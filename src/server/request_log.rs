@@ -10,10 +10,12 @@
 //! ```
 //!
 //! so the line is stdout, untagged, untimestamped, and printed BEFORE the handler runs. The
-//! known-missing behaviour is recorded in
-//! `packages/underload/harness/docs/issues/minor-relay-gateway-silence-adds-no-per-request-provider-log.md`:
-//! it belongs to the GATEWAY layer (this file), never to the provider relay path, and this file
-//! is exactly that layer - one line per request, on every listener, whoever ends up answering.
+//! known-missing behaviour was recorded when issue 0037 was filed; that issue closed on 2026-12-05
+//! and its former file
+//! (`packages/underload/harness/docs/issues/minor-relay-gateway-silence-adds-no-per-request-provider-log.md`)
+//! is deleted. It belongs to the GATEWAY layer (this file), never to the provider relay path, and
+//! this file is exactly that layer - one line per request, on every listener, whoever ends up
+//! answering.
 //!
 //! # Where the line goes, and why that is the hard part
 //!
