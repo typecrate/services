@@ -1957,17 +1957,19 @@ async fn pets_list_ignores_every_query_parameter_it_does_not_declare() {
 /// below are what keep that claim true.
 const PLAYGROUND_CSP: &str = "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'";
 
-/// The whole listing, exactly as the generated table serialises it today: the three `/v1/harness`
-/// rows, the four `/providers/private/v1` rows, the fifteen sample endpoints, and the one demo row
-/// that declares `8010` - in order, with the summaries their route files author.
+/// The whole listing, exactly as the generated table serialises it today: the five `/v1/comfy`
+/// rows, the three `/v1/harness` rows, the four `/providers/private/v1` rows, the fifteen sample
+/// endpoints, and the one demo row that declares `8010` - in order, with the summaries their
+/// route files author.
 ///
 /// Two orders combine into this sequence, and both are pinned elsewhere:
 ///   * between files it is the scanner's registration order (byte-wise comparison
 ///     of the scan-root-relative path, `build_support/discovery.rs`, asserted in
 ///     `tests/discovery.rs`), which puts the FOREIGN tree
-///     `packages/typecrate/harness/endpoint/harness/harness-route.rs` (T6) first, then the second
-///     FOREIGN tree `packages/typecrate/provider/endpoint/provider/provider-route.rs`, then this
-///     package's `packages/typecrate/services/examples/endpoints/echo/…`, then `endpoints/health/…`,
+///     `packages/typecrate/comfy/endpoint/comfy/comfy-route.rs` first, then the harness bridge
+///     `packages/typecrate/harness/endpoint/harness/harness-route.rs`, then the provider bridge
+///     `packages/typecrate/provider/endpoint/provider/provider-route.rs`, then this package's
+///     `packages/typecrate/services/examples/endpoints/echo/…`, then `endpoints/health/…`,
 ///     `endpoints/locations/…` and finally `endpoints/pets/…`;
 ///   * inside one file it is the order the entries are written in
 ///     `crate::service_routes!` (`src/server/metadata.rs:128-160`), concatenated
@@ -1981,21 +1983,55 @@ const PLAYGROUND_CSP: &str = "default-src 'self'; img-src 'self' data:; script-s
 /// `GET`/`PUT`/`PATCH`/`DELETE`), which is the order their route files declare them.
 ///
 /// The table is NOT filtered by port (`build_support/mod.rs`, `GENERATED_METADATA_FUNCTION`): it is
-/// one row per mounted `(method, path, port)`, so the `health` sample - declared twice in
-/// `examples/endpoints/health/health-route.rs`, once unported and once with `, port: 8010` -
-/// contributes the row at index 9 AND the `port`-carrying row at index 10, in the order the file
-/// writes the two groups. That duplicate path is deliberate and is what makes the listing answer
-/// "which listener serves this API path", so the two summaries differ on purpose; nothing else in
-/// the table repeats a path.
+/// one row per mounted `(method, path, port)`, so the Comfy bridge contributes the same
+/// `/v1/comfy/{*rest}` row on listeners 9000, 9300, and 9350, and the `health` sample - declared
+/// twice in `examples/endpoints/health/health-route.rs`, once unported and once with `, port:
+/// 8010` - contributes its unported row AND its `port`-carrying row in the order the file writes
+/// the two groups. Those duplicate paths are deliberate and are what makes the listing answer
+/// "which listener serves this API path", so their summaries differ on purpose.
 ///
 /// Like `health_body`, this is a value edited on purpose: adding a sample endpoint, declaring a
 /// port, or rewording a summary changes the listing, and the listing is asserted exactly.
 fn route_table() -> JsonValue {
     json!([
-        // T6: the `/v1/harness` bridge, registered FIRST because its route file lives in the
-        // harness package, and in the order that file's `crate::service_routes!` block declares
-        // them. `ANY` is the listing token of a verb-agnostic mount (`axum::routing::any`), not a
-        // wire verb - `src/server/metadata.rs`, "The `ANY` verb".
+        // The Comfy bridge, registered FIRST because its route file's path sorts before the
+        // harness bridge. The catch-all routes are the dispatcher shape: the Comfy router owns its
+        // own child table (including the 307 tier), so the bridge hands it every path below the
+        // mount. `ANY` is the listing token of a verb-agnostic mount, not a wire verb.
+        {
+            "method": "ANY",
+            "path": "/v1/comfy",
+            "summary": "ComfyUI gateway document and redirects",
+            "port": 9000,
+        },
+        {
+            "method": "ANY",
+            "path": "/v1/comfy/{*rest}",
+            "summary": "ComfyUI gateway resources (workflows, generations, media, preferences)",
+            "port": 9000,
+        },
+        {
+            "method": "ANY",
+            "path": "/v1/preferences/variables",
+            "summary": "ComfyUI dashboard preference variables",
+            "port": 9000,
+        },
+        {
+            "method": "ANY",
+            "path": "/v1/comfy/{*rest}",
+            "summary": "ComfyUI cloud worker resources (pods and prompts)",
+            "port": 9300,
+        },
+        {
+            "method": "ANY",
+            "path": "/v1/comfy/{*rest}",
+            "summary": "ComfyUI workflows collection worker resources",
+            "port": 9350,
+        },
+        // T6: the `/v1/harness` bridge, registered after the Comfy bridge because its route file
+        // sorts next, and in the order that file's `crate::service_routes!` block declares them.
+        // `ANY` is the listing token of a verb-agnostic mount (`axum::routing::any`), not a wire
+        // verb - `src/server/metadata.rs`, "The `ANY` verb".
         {
             "method": "ANY",
             "path": "/v1/harness",
@@ -2271,8 +2307,15 @@ fn listing_entries<'a>(
         .collect()
 }
 
+/// The three listeners the Comfy bridge declares
+/// (`packages/typecrate/comfy/endpoint/comfy/comfy-route.rs`), matching the standalone
+/// `typecrate-comfy-server` defaults.
+const COMFY_GATEWAY_PORT: u16 = 9000;
+const COMFY_CLOUD_PORT: u16 = 9300;
+const COMFY_WORKFLOWS_PORT: u16 = 9350;
+
 /// The port the `health` sample declares with its second `, port:` group
-/// (`examples/endpoints/health/health-route.rs`) - one of the two declared ports in this build.
+/// (`examples/endpoints/health/health-route.rs`) - one of the declared ports in this build.
 const PORTED_HEALTH_PORT: u16 = 8010;
 
 /// The port every `/providers/private/v1` group declares
@@ -2481,17 +2524,17 @@ async fn routes_metadata_lists_exactly_the_generated_endpoints() {
     );
     assert_eq!(
         entries.len(),
-        23,
-        "the listing did not report the three harness rows, the four provider rows, the fifteen \
-         sample endpoints and the five ported rows: {raw}"
+        28,
+        "the listing did not report the five Comfy rows, the three harness rows, the four provider \
+         rows, the fifteen sample endpoints and the ten ported rows: {raw}"
     );
 
     // The port half of the shape, asserted as an exact list rather than a filter that merely
-    // "finds" a ported row: exactly FIVE rows carry `port` - the four `8800` provider rows in
-    // listing order, then the second `GET /v1/services/health` declaration on `8010`. Every other
-    // row must have no `port` key at all, which is what `skip_serializing_if` is for - a
-    // `"port": null` on an unported row would be a wire-format change hiding behind this test's
-    // `body` comparison.
+    // "finds" a ported row: exactly TEN rows carry `port` - the five Comfy rows in listing order,
+    // then the four `8800` provider rows, then the second `GET /v1/services/health` declaration
+    // on `8010`. Every other row must have no `port` key at all, which is what
+    // `skip_serializing_if` is for - a `"port": null` on an unported row would be a wire-format
+    // change hiding behind this test's `body` comparison.
     let ported: Vec<(&str, &str, u16)> = entries
         .iter()
         .filter_map(|&(method, path, _, port)| port.map(|port| (method, path, port)))
@@ -2499,6 +2542,11 @@ async fn routes_metadata_lists_exactly_the_generated_endpoints() {
     assert_eq!(
         ported,
         [
+            ("ANY", "/v1/comfy", COMFY_GATEWAY_PORT),
+            ("ANY", "/v1/comfy/{*rest}", COMFY_GATEWAY_PORT),
+            ("ANY", "/v1/preferences/variables", COMFY_GATEWAY_PORT),
+            ("ANY", "/v1/comfy/{*rest}", COMFY_CLOUD_PORT),
+            ("ANY", "/v1/comfy/{*rest}", COMFY_WORKFLOWS_PORT),
             (
                 "ANY",
                 "/providers/private/v1/chat/completions",
@@ -2736,37 +2784,87 @@ fn dispatch_on_port(
     }
 }
 
-/// The twenty-three rows of `route_table`, in that order, each with its contract answer and the
+/// The twenty-eight rows of `route_table`, in that order, each with its contract answer and the
 /// listener it is served on.
 ///
-/// The seven `ANY` rows come first, and they are dispatched with the LITERAL method the listing
+/// The twelve `ANY` rows come first, and they are dispatched with the LITERAL method the listing
 /// advertises: `axum::routing::any` matches every verb, so an `ANY` request really does reach the
-/// handler, and the answer is the handler's OWN contract response for a verb it does not declare. The
-/// three harness rows get the harness dispatcher's sentences (405, naming the allowed verbs, or 404
-/// for a path it does not know); those sentences are what make this a precedence proof as well as a
-/// dispatch proof, because the two harness mounts answer the SAME wrong verb with two DIFFERENT
-/// messages, so a router that handed `/v1/harness/stream` to the catch-all would fail here instead of
-/// quietly passing. The four provider rows get the gateway's verb-miss answer,
-/// `400 {"error":"handler not found"}`: the TypeScript route objects are verb-KEYED maps, and
-/// `typecrate_provider::serve` reproduces that refusal as gate (1) of every handler — BEFORE the
-/// readiness gate — so the answer is the same whether or not this machine has a vault artifact, which
-/// is what makes one body pinnable for all four rows (`packages/typecrate/provider/tests/routes.rs`,
+/// handler, and the answer is the handler's OWN contract response for a verb it does not declare.
+/// The five Comfy rows are a dispatcher mount: `/v1/comfy` and the three `/v1/comfy/{*rest}` rows
+/// reach the embedded Comfy routers, so an unknown child is the router's ordinary 404 and the
+/// preferences fallback is Comfy's `400 {"error":"handler not found"}`. The three harness rows get
+/// the harness dispatcher's sentences (405, naming the allowed verbs, or 404 for a path it does not
+/// know); those sentences are what make this a precedence proof as well as a dispatch proof, because
+/// the two harness mounts answer the SAME wrong verb with two DIFFERENT messages, so a router that
+/// handed `/v1/harness/stream` to the catch-all would fail here instead of quietly passing. The
+/// four provider rows get the gateway's verb-miss answer, `400 {"error":"handler not found"}`: the
+/// TypeScript route objects are verb-KEYED maps, and `typecrate_provider::serve` reproduces that
+/// refusal as gate (1) of every handler — BEFORE the readiness gate — so the answer is the same
+/// whether or not this machine has a vault artifact, which is what makes one body pinnable for all
+/// four rows (`packages/typecrate/provider/tests/routes.rs`,
 /// `the_advertised_any_verb_is_refused_before_readiness_on_every_route`, proves the same bytes against
 /// a ready AND an unready state).
 ///
-/// Rows 4-7 are the provider mount, dispatched against the 8800 listener, and row 11 is the ported
-/// `health` row, dispatched against the 8010 listener: both are dispatched against their OWN
-/// listener. The `health` answer happens to be the same body row 10 answers on the default listener -
-/// the same handler, and a port is not part of the URL - which is exactly the point: two listeners,
-/// one API path, neither declaration overriding the other. The provider rows have no unported twin,
-/// so their 8800 answer is the only answer those paths have anywhere. The isolation half (what the
-/// 8010 listener does NOT serve) is pinned by the dedicated port tests below, because on that
-/// particular path the default listener answers for its own unported twin and cannot tell the two
-/// apart.
-fn dispatch_plan() -> [Dispatch; 23] {
+/// The five Comfy rows are dispatched against their own 9000/9300/9350 listeners; rows 12-15 are
+/// the provider mount on 8800, and the ported `health` row is on 8010. The `health` answer happens
+/// to be the same body its unported twin answers on the default listener - the same handler, and a
+/// port is not part of the URL - which is exactly the point: two listeners, one API path, neither
+/// declaration overriding the other. The provider rows have no unported twin, so their 8800 answer
+/// is the only answer those paths have anywhere. The isolation half (what a port listener does NOT
+/// serve) is pinned by the dedicated port tests below.
+fn dispatch_plan() -> [Dispatch; 28] {
     let pets = pets();
     let locations = locations();
     [
+        // The Comfy bridge, in its route file's declaration order. The two gateway probes are
+        // unknown children of the dispatched router, so they are the ordinary empty 404; the
+        // preferences route reaches Comfy's method fallback, whose `ANY` refusal is its own 400.
+        // The cloud/workflows probes are likewise unknown children of those worker routers.
+        dispatch_on_port(
+            COMFY_GATEWAY_PORT,
+            "ANY",
+            "/v1/comfy",
+            None,
+            reqwest::StatusCode::NOT_FOUND,
+            "",
+            None,
+        ),
+        dispatch_on_port(
+            COMFY_GATEWAY_PORT,
+            "ANY",
+            "/v1/comfy/{*rest}",
+            None,
+            reqwest::StatusCode::NOT_FOUND,
+            "",
+            None,
+        ),
+        dispatch_on_port(
+            COMFY_GATEWAY_PORT,
+            "ANY",
+            "/v1/preferences/variables",
+            None,
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"handler not found"}"#,
+            None,
+        ),
+        dispatch_on_port(
+            COMFY_CLOUD_PORT,
+            "ANY",
+            "/v1/comfy/{*rest}",
+            None,
+            reqwest::StatusCode::NOT_FOUND,
+            "",
+            None,
+        ),
+        dispatch_on_port(
+            COMFY_WORKFLOWS_PORT,
+            "ANY",
+            "/v1/comfy/{*rest}",
+            None,
+            reqwest::StatusCode::NOT_FOUND,
+            "",
+            None,
+        ),
         // The harness bridge, in its route file's declaration order. No body: a wrong verb is
         // refused before the body is read (the contract's laziness rule, `api.ts:4009`).
         dispatch(
@@ -2990,6 +3088,9 @@ async fn every_listed_endpoint_is_the_method_the_socket_dispatches() {
     // even though the routes declare fixed ports.
     let isolated = TestServer::serve_for(Some(PORTED_HEALTH_PORT), store.state()).await;
     let provider = TestServer::serve_for(Some(PROVIDER_PORT), store.state()).await;
+    let comfy_gateway = TestServer::serve_for(Some(COMFY_GATEWAY_PORT), store.state()).await;
+    let comfy_cloud = TestServer::serve_for(Some(COMFY_CLOUD_PORT), store.state()).await;
+    let comfy_workflows = TestServer::serve_for(Some(COMFY_WORKFLOWS_PORT), store.state()).await;
     let client = client();
 
     let listing = json_body(
@@ -3042,6 +3143,11 @@ async fn every_listed_endpoint_is_the_method_the_socket_dispatches() {
             // The provider mount's own listener: without this arm every one of the four provider
             // plan rows would hit the panic below instead of being dispatched.
             Some(PROVIDER_PORT) => &provider,
+            // The three Comfy listeners. Each is a real `app_for` router, so the bridge is
+            // dispatched through the same generated table the binary serves.
+            Some(COMFY_GATEWAY_PORT) => &comfy_gateway,
+            Some(COMFY_CLOUD_PORT) => &comfy_cloud,
+            Some(COMFY_WORKFLOWS_PORT) => &comfy_workflows,
             Some(port) => panic!("the dispatch plan declares an unmodelled port {port}"),
         };
         let concrete = row
@@ -3139,6 +3245,9 @@ async fn every_listed_endpoint_is_the_method_the_socket_dispatches() {
 
     // Every listener shuts down: the extra ones first so a leaked serve task cannot outlive the
     // test that started it.
+    comfy_workflows.shutdown().await;
+    comfy_cloud.shutdown().await;
+    comfy_gateway.shutdown().await;
     provider.shutdown().await;
     isolated.shutdown().await;
     server.shutdown().await;
@@ -3391,14 +3500,69 @@ async fn a_port_listener_serves_only_the_groups_that_declare_it() {
 }
 
 #[tokio::test]
+async fn comfy_bridge_serves_the_real_workflow_collection_and_redirect_tier() {
+    let store = StoreFixture::new("comfy-bridge");
+    let gateway = TestServer::serve_for(Some(COMFY_GATEWAY_PORT), store.state()).await;
+    let workflows = TestServer::serve_for(Some(COMFY_WORKFLOWS_PORT), store.state()).await;
+    let client = client();
+
+    // The collection listener is the real Comfy router, not a stub: an empty store is the
+    // origin's `{"workflows":[]}` envelope.
+    let collection = send(
+        &client,
+        &workflows,
+        reqwest::Method::GET,
+        "/v1/comfy/workflows",
+        None,
+    )
+    .await;
+    assert_eq!(collection.status, reqwest::StatusCode::OK);
+    assert_eq!(collection.content_type.as_deref(), Some("application/json"));
+    assert_eq!(collection.body, r#"{"workflows":[]}"#);
+
+    // The gateway serves the 307 tier: the same collection path hops to the workflows port
+    // with the dialed host preserved and only the port rewritten. A no-redirect client is
+    // required: the declared 9350 is not the ephemeral socket this test serves on, so following
+    // the Location would leave the test transport.
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("a no-redirect client builds");
+    let redirect = send(
+        &no_redirect,
+        &gateway,
+        reqwest::Method::GET,
+        "/v1/comfy/workflows?probe=1",
+        None,
+    )
+    .await;
+    assert_eq!(redirect.status, reqwest::StatusCode::TEMPORARY_REDIRECT);
+    let expected_location =
+        format!("http://127.0.0.1:{COMFY_WORKFLOWS_PORT}/v1/comfy/workflows?probe=1");
+    assert_eq!(
+        redirect.location.as_deref(),
+        Some(expected_location.as_str())
+    );
+
+    workflows.shutdown().await;
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
 async fn declared_ports_reports_exactly_the_ports_the_listing_declares() {
     // The helper is derived from the generated table, so it has to agree with the published
-    // listing to the row: `[8010, 8800]` here, and the five `port`-carrying rows there (four on
-    // 8800, one on 8010). Asserted as an exact `Vec` (sorted and deduplicated by contract), never
-    // as `contains`.
+    // listing to the row: `[8010, 8800, 9000, 9300, 9350]` here, and the ten `port`-carrying rows
+    // there (five Comfy rows across its three listeners, four on 8800, one on 8010). Asserted as
+    // an exact `Vec` (sorted and deduplicated by contract), never as `contains`.
     assert_eq!(
         declared_ports(),
-        vec![PORTED_HEALTH_PORT, PROVIDER_PORT],
+        vec![
+            PORTED_HEALTH_PORT,
+            PROVIDER_PORT,
+            COMFY_GATEWAY_PORT,
+            COMFY_CLOUD_PORT,
+            COMFY_WORKFLOWS_PORT
+        ],
         "the declared ports are not exactly the groups this build compiles in"
     );
 

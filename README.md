@@ -52,11 +52,12 @@ The one artifact outside the package is the discovery snapshot,
 `build.rs` watches so a new endpoint folder is picked up by the next `npm` run (see
 [Rebuild tracking](#rebuild-tracking-what-re-runs-the-scan-and-what-needs-a-re-scan)).
 
-Two discovered **route trees live outside this package**: the repository-root scan also finds
-`packages/typecrate/harness/endpoint/harness/harness-route.rs`, the `/v1/harness` bridge, which
-calls into the sibling `typecrate-harness` crate, and
+Three discovered **route trees live outside this package**: the repository-root scan finds
+`packages/typecrate/comfy/endpoint/comfy/comfy-route.rs`, the `/v1/comfy` bridge, which calls
+into the sibling `typecrate-comfy` crate; `packages/typecrate/harness/endpoint/harness/harness-route.rs`,
+the `/v1/harness` bridge, which calls into the sibling `typecrate-harness` crate; and
 `packages/typecrate/provider/endpoint/provider/provider-route.rs`, the `/providers/private/v1`
-bridge, which calls into the sibling `typecrate-provider` crate (both native path dependencies).
+bridge, which calls into the sibling `typecrate-provider` crate (all native path dependencies).
 That is what makes the scan root the repository rather than this folder — see
 [Harness gateway](#harness-gateway-v1harness).
 
@@ -90,12 +91,15 @@ them and anything after npm's own `--` separator reaches the executable:
 npm start -- --port 4321 --database-root D:\data         # LAN-reachable on :4321
 npm start -- --addr 127.0.0.1                            # the loopback opt-in
 cargo run --bin typecrate-services-server --locked -- --help   # the same, without npm
+npm start -- --tls-cert cert.pem --tls-key key.pem        # every listener HTTPS, same ports
 ```
 
 | Setting | Flag | Environment | Default |
 | --- | --- | --- | --- |
 | Bind address | `-a, --addr <ip[:port]>`, `--port <port>` | `TYPECRATE_SERVICES_ADDR` | `0.0.0.0:8000` |
 | Writable data root | `--database-root <dir>` | `TYPECRATE_SERVICES_DATABASE_ROOT` | `<repo-parent>/temporary/dump` |
+| TLS certificate chain | `--tls-cert <file.pem>` | `TYPECRATE_SERVICES_TLS_CERT` | — (plain HTTP) |
+| TLS private key | `--tls-key <file.pem>` | `TYPECRATE_SERVICES_TLS_KEY` | — (plain HTTP) |
 | Request body cap | — (constant) | — | `1 MiB` (`server::MAX_REQUEST_BODY_BYTES`) |
 | Log verbosity | — (no flag) | `RUST_LOG` | `info` — `off|none|error|warn|info|debug|trace`, optionally `target=level` scoped ([What a running server prints](#what-a-running-server-prints)) |
 
@@ -124,11 +128,15 @@ Security posture, deliberately:
 - **trusted networks only** — requests are unauthenticated and there is no
   Origin/CORS gate, so this server belongs on a trusted LAN, not on the public
   internet (no reverse proxy or tunnel in front of it yet).
-- **plain HTTP, no TLS** — the listener answers HTTP/1.1 in the clear, so a browser
-  shows its usual "Not secure" warning at `http://<LAN ip>:8000/` and an HTTPS-only
-  page cannot call it. Cosmetic for a LAN tool, but it also means anything typed into
-  the playground — a header value, a body — crosses the network unencrypted, so do not
-  send a secret you would not show a colleague on the same Wi-Fi.
+- **plain HTTP by default, optional TLS** — without `--tls-cert`/`--tls-key` the
+  listener answers HTTP/1.1 in the clear, so a browser shows its usual "Not secure"
+  warning at `http://<LAN ip>:8000/` and an HTTPS-only page cannot call it. Passing
+  both files makes EVERY listener HTTPS on its usual port. The certificate must be
+  trusted by the browser (a private IP needs a local CA, e.g. `mkcert 192.168.50.109`);
+  an HTTPS page still needs the browser's local-network permission before it may call
+  a private address. TLS is terminated by the listener itself (no proxy required), and
+  `X-Forwarded-Proto: https` is stamped in-process so the request log and the Comfy 307
+  tier keep the scheme. Neither half of the pair is accepted alone.
 - **one body cap, applied by the server** — an oversized POST is refused with
   `413 Failed to buffer the request body: length limit exceeded` before any
   endpoint parses it, so no route can forget to limit itself.
@@ -1148,19 +1156,14 @@ the artifact. How the vault itself works — scopes, consumers, the artifact sha
 
 This milestone is the framework, not the migration:
 
-- **No TypeScript endpoint has been ported** except two. The `GET`/`POST`-style documented
-  routes — twenty-three listing rows: three `ANY` rows of the harness bridge, four `ANY` rows of
-  the provider bridge, fifteen sample routes, and the second `health` row that declares port
-  `8010` — are the package's own samples
-  (`examples/endpoints/**`), and the two REST
-  samples are toy CRUD written to demonstrate the framework, not a port of anything. The
-  `@underload/service` catalogue (comfy, database, preferences, …) still runs on the TS gateway,
-  which stays untouched. `harness` and `provider` are the exceptions: their Rust ports live in
-  `packages/typecrate/harness` and `packages/typecrate/provider` and reach the wire through the
-  discovered bridges described in
-  [Harness gateway](#harness-gateway-v1harness) — the gateway serves `/v1/harness`, the TS harness
-  package is still its own host, and the TS `packages/agentic/provider` (whose `/providers/private/v1`
-  contract the Rust provider reproduces) stays in place and untouched as well.
+- **Three TypeScript surfaces are ported**: Comfy, harness and provider. Their Rust ports live in
+  `packages/typecrate/comfy`, `packages/typecrate/harness` and `packages/typecrate/provider`, and
+  each reaches the wire through a discovered bridge (`endpoint/**/*-route.rs`) that calls into its
+  sibling crate. The Comfy bridge mounts the same 9000/9300/9350 routers the standalone executable
+  serves (the 9xxx series avoids 6000, which browsers refuse as an X11 port); the harness bridge
+  serves `/v1/harness`; and the provider bridge reproduces the `/providers/private/v1` contract. The rest of the `@underload/service` catalogue (database,
+  preferences, …) still runs on the TS gateway, which stays untouched. The package's own
+  `examples/endpoints/**` routes are framework samples, not ports of anything.
 - **Several listeners, one process, no redirect.** A route group may name its own listener with
   the trailing `, port:` slot, and the bin binds one listener per distinct declared port beside
   its default one (`server::declared_ports()` → `server::app_for`), each serving only the groups

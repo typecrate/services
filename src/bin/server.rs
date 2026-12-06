@@ -25,6 +25,12 @@
 //! loopback start. The banner therefore never prints the bind answer (`0.0.0.0`) as a
 //! URL - it prints loopback URLs for this machine plus a detected LAN URL, and says
 //! plainly that binding is only half of cross-device reachability (see `banner_lines`).
+//!
+//! TLS: `--tls-cert` + `--tls-key` switch every listener to HTTPS on its existing port
+//! (`server::tls`). Both are required together; the pair is loaded before any socket is
+//! bound, so a bad certificate stops the start instead of producing a listener that
+//! accepts TCP and drops every handshake. The URLs the banner prints, the request-log
+//! scheme and the Comfy 307 tier all follow the listener's scheme.
 
 // ---------------------------------------------------------------------------
 // Native runtime.
@@ -39,6 +45,7 @@ mod native {
     use tokio::sync::watch;
     use tokio::task::JoinSet;
     use typecrate_services::logging::{self, LEVEL_ENV};
+    use typecrate_services::server::tls::{self, TlsSettings};
     use typecrate_services::server::{
         AppState, MAX_REQUEST_BODY_BYTES, app_for, declared_ports, default_database_root,
         normalize_lexically,
@@ -56,6 +63,10 @@ mod native {
     const ADDR_ENV: &str = "TYPECRATE_SERVICES_ADDR";
     /// Database root override (see `server::default_database_root`).
     const DATABASE_ROOT_ENV: &str = "TYPECRATE_SERVICES_DATABASE_ROOT";
+    /// TLS certificate-chain path (PEM). Paired with [`TLS_KEY_ENV`].
+    const TLS_CERT_ENV: &str = "TYPECRATE_SERVICES_TLS_CERT";
+    /// TLS private-key path (PEM). Paired with [`TLS_CERT_ENV`].
+    const TLS_KEY_ENV: &str = "TYPECRATE_SERVICES_TLS_KEY";
 
     /// Default bind: every interface on the documented port, i.e. the same public
     /// surface the TS gateway (`0.0.0.0`) has, so an unconfigured native start is
@@ -109,11 +120,21 @@ OPTIONS:
                              dump boundary the TS service uses. It is NOT the
                              endpoint scanner root, and no filesystem path is ever
                              returned over HTTP.
+        --tls-cert <file.pem>  Serve HTTPS on every listener. PEM certificate chain,
+                             leaf first. Requires --tls-key; neither alone is
+                             accepted, because an HTTPS listener with no key (or a
+                             key with no chain) cannot complete a handshake.
+        --tls-key <file.pem>   PEM private key paired with --tls-cert (PKCS#8,
+                             PKCS#1 or SEC1). A private address needs a locally
+                             trusted certificate (mkcert <ip>) or a TLS proxy in
+                             front with a public name.
     -h, --help               Print this help and exit.
 
 ENVIRONMENT:
     TYPECRATE_SERVICES_ADDR            same meaning as --addr
     TYPECRATE_SERVICES_DATABASE_ROOT   same meaning as --database-root
+    TYPECRATE_SERVICES_TLS_CERT        same meaning as --tls-cert
+    TYPECRATE_SERVICES_TLS_KEY         same meaning as --tls-key
     RUST_LOG                           log verbosity: off|none|error|warn|info|
                                        debug|trace, optionally scoped to a target
                                        prefix (`typecrate_provider=trace`). A spec is a
@@ -221,6 +242,11 @@ WHERE IT ANSWERS (framework builtins of the DEFAULT listener, not endpoint route
 SECURITY:
     Requests are unauthenticated and there is no Origin/CORS gate yet, so publish
     this server on a trusted LAN only - never straight onto the public internet.
+    Plain HTTP is the default; --tls-cert/--tls-key make every listener HTTPS so
+    an HTTPS page can call it without tripping mixed content. The certificate
+    must be trusted by the browser (a private address needs a local CA, e.g.
+    `mkcert <ip>`), and a public HTTPS page still needs the browser's local
+    network permission for a private address.
     The endpoint set today is this package's own samples (health, echo); the
     TypeScript service endpoints are not ported yet.
 
@@ -237,6 +263,10 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
         /// Held as a `PathBuf` (lossless from `OsString`) so the resolver can hand a
         /// `&Path` to the same normaliser the library default goes through.
         database_root: Option<PathBuf>,
+        /// PEM certificate chain; paired with `tls_key`.
+        tls_cert: Option<PathBuf>,
+        /// PEM private key; paired with `tls_cert`.
+        tls_key: Option<PathBuf>,
         help: bool,
     }
 
@@ -245,6 +275,8 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
     struct Config {
         addr: SocketAddr,
         database_root: PathBuf,
+        /// `Some` when every listener serves HTTPS; `None` is the plain-HTTP default.
+        tls: Option<TlsSettings>,
         help: bool,
     }
 
@@ -344,10 +376,14 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
         // `var_os`.
         let env_addr = std::env::var(ADDR_ENV).ok();
         let env_root = std::env::var_os(DATABASE_ROOT_ENV);
+        let env_tls_cert = std::env::var_os(TLS_CERT_ENV);
+        let env_tls_key = std::env::var_os(TLS_KEY_ENV);
         from_parts(
             &flags,
             env_addr.as_deref(),
             env_root.as_deref().map(Path::new),
+            env_tls_cert.as_deref().map(Path::new),
+            env_tls_key.as_deref().map(Path::new),
         )
     }
 
@@ -359,6 +395,8 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
         flags: &Flags,
         env_addr: Option<&str>,
         env_database_root: Option<&Path>,
+        env_tls_cert: Option<&Path>,
+        env_tls_key: Option<&Path>,
     ) -> Result<Config, String> {
         let default_addr: SocketAddr = DEFAULT_ADDR
             .parse()
@@ -371,6 +409,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             return Ok(Config {
                 addr: default_addr,
                 database_root: default_database_root(),
+                tls: None,
                 help: true,
             });
         }
@@ -400,9 +439,36 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             },
         };
 
+        // TLS is all-or-nothing per setting pair: a certificate without a key (or
+        // the reverse) cannot handshake, so it is a usage error instead of a start
+        // that fails on the first browser. Flag > env for each half; mixing a flag
+        // with the other half from the environment is allowed and is exactly what
+        // the precedence table promises.
+        let tls_cert = flags.tls_cert.as_deref().or(env_tls_cert);
+        let tls_key = flags.tls_key.as_deref().or(env_tls_key);
+        let tls = match (tls_cert, tls_key) {
+            (Some(certificate), Some(private_key)) => {
+                Some(TlsSettings::new(certificate, private_key))
+            }
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err(
+                    "--tls-cert was given without --tls-key; both are required for HTTPS"
+                        .to_owned(),
+                );
+            }
+            (None, Some(_)) => {
+                return Err(
+                    "--tls-key was given without --tls-cert; both are required for HTTPS"
+                        .to_owned(),
+                );
+            }
+        };
+
         Ok(Config {
             addr,
             database_root,
+            tls,
             help: false,
         })
     }
@@ -413,6 +479,8 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
         let mut addr: Option<String> = None;
         let mut port: Option<u16> = None;
         let mut database_root: Option<PathBuf> = None;
+        let mut tls_cert: Option<PathBuf> = None;
+        let mut tls_key: Option<PathBuf> = None;
         let mut help = false;
 
         let mut index = 0;
@@ -433,6 +501,12 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
                 "--database-root" => {
                     database_root = Some(take_path(args, &mut index, flag)?);
                 }
+                "--tls-cert" => {
+                    tls_cert = Some(take_path(args, &mut index, flag)?);
+                }
+                "--tls-key" => {
+                    tls_key = Some(take_path(args, &mut index, flag)?);
+                }
                 other => return Err(format!("unknown option `{other}`")),
             }
         }
@@ -441,6 +515,8 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             addr,
             port,
             database_root,
+            tls_cert,
+            tls_key,
             help,
         })
     }
@@ -559,12 +635,17 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
         local.ip()
     }
 
-    /// `http://<ip>:<port><path>`. Rebuilding a `SocketAddr` rather than pasting the
+    /// `http://` or `https://`, the scheme every URL the banner/help prints uses.
+    fn scheme(tls: bool) -> &'static str {
+        if tls { "https" } else { "http" }
+    }
+
+    /// `<scheme>://<ip>:<port><path>`. Rebuilding a `SocketAddr` rather than pasting the
     /// ip is what makes an IPv6 URL correct: `SocketAddr`'s `Display` brackets it,
     /// which `http://::1:8000/` would not be.
-    fn url_for(ip: IpAddr, port: u16, path: &str) -> String {
+    fn url_for(scheme: &str, ip: IpAddr, port: u16, path: &str) -> String {
         let address = SocketAddr::new(ip, port);
-        format!("http://{address}{path}")
+        format!("{scheme}://{address}{path}")
     }
 
     /// The source address this host would use to reach `peer`. UDP `connect` is a
@@ -619,12 +700,15 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
     /// `lan_ip` is the caller's probe result, never read here, and the remaining
     /// facts (`database root`, body cap) are printed by `serve`, which is where
     /// `AppState` is in scope.
-    fn banner_lines(local: SocketAddr, lan_ip: Option<IpAddr>) -> Vec<String> {
+    fn banner_lines(scheme: &str, local: SocketAddr, lan_ip: Option<IpAddr>) -> Vec<String> {
         let port = local.port();
         let here = local_report_ip(local);
         let mut lines = vec![
-            banner_field("playground:", url_for(here, port, PLAYGROUND_PATH)),
-            banner_field("endpoint list:", url_for(here, port, ROUTE_LISTING_PATH)),
+            banner_field("playground:", url_for(scheme, here, port, PLAYGROUND_PATH)),
+            banner_field(
+                "endpoint list:",
+                url_for(scheme, here, port, ROUTE_LISTING_PATH),
+            ),
         ];
 
         if is_loopback(local.ip()) {
@@ -646,13 +730,13 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
         // explicit non-loopback bind -> the operator already named the interface.
         let reachable = if is_wildcard(local.ip()) {
             match lan_ip {
-                Some(ip) => url_for(ip, port, PLAYGROUND_PATH),
+                Some(ip) => url_for(scheme, ip, port, PLAYGROUND_PATH),
                 // Probe found nothing routable (offline, or only link-local
                 // candidates): keep the placeholder instead of inventing an address.
-                None => format!("http://<this machine's LAN ip>:{port}/"),
+                None => format!("{scheme}://<this machine's LAN ip>:{port}/"),
             }
         } else {
-            url_for(local.ip(), port, PLAYGROUND_PATH)
+            url_for(scheme, local.ip(), port, PLAYGROUND_PATH)
         };
         lines.push(banner_field("other devices:", reachable));
         lines.push(banner_field(
@@ -730,13 +814,13 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
     /// The label reports the port the SOCKET bound (what a client dials), the path list
     /// the port the group DECLARED; those are the same number except for a literal
     /// `port: 0` declaration, which asks the OS for a free port.
-    fn extra_listener_lines(extra: &[(SocketAddr, Vec<String>)]) -> Vec<String> {
+    fn extra_listener_lines(scheme: &str, extra: &[(SocketAddr, Vec<String>)]) -> Vec<String> {
         extra
             .iter()
             .map(|(addr, routes)| {
                 // Same rule as the default listener's lines: a wildcard bind is reported
                 // as loopback, because `http://0.0.0.0:8010` is not something to open.
-                let base = url_for(local_report_ip(*addr), addr.port(), "");
+                let base = url_for(scheme, local_report_ip(*addr), addr.port(), "");
                 let served = if routes.is_empty() {
                     // Unreachable today (every derived port comes from a row that names
                     // itself), but an honest line beats a dangling ` - `.
@@ -794,6 +878,20 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             eprintln!("typecrate-services-server: {message}");
             return EXIT_RUNTIME;
         }
+
+        // Load the certificate/key BEFORE binding: a TLS listener that accepts TCP and
+        // then drops every handshake would look "up" in the banner while serving nothing.
+        let tls_acceptor = match &config.tls {
+            Some(settings) => match tls::acceptor(settings) {
+                Ok(acceptor) => Some(acceptor),
+                Err(error) => {
+                    eprintln!("typecrate-services-server: cannot start HTTPS: {error}");
+                    return EXIT_RUNTIME;
+                }
+            },
+            None => None,
+        };
+        let url_scheme = scheme(tls_acceptor.is_some());
 
         let listener = match TcpListener::bind(config.addr).await {
             Ok(listener) => listener,
@@ -872,7 +970,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
         } else {
             None
         };
-        for line in banner_lines(local, lan_ip) {
+        for line in banner_lines(url_scheme, local, lan_ip) {
             println!("{line}");
         }
         // Then one line per extra listener - empty when nothing was declared, which is
@@ -881,7 +979,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             .iter()
             .map(|(_, addr, port)| (*addr, declared_routes_for_port(*port)))
             .collect();
-        for line in extra_listener_lines(&banner_extra) {
+        for line in extra_listener_lines(url_scheme, &banner_extra) {
             println!("{line}");
         }
 
@@ -915,19 +1013,45 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
         {
             let stop = stop_rx.clone();
             let state = state.clone();
+            let acceptor = tls_acceptor.clone();
             serving.spawn(async move {
-                axum::serve(listener, app_for(None, state))
-                    .with_graceful_shutdown(wait_for_shutdown(stop))
-                    .await
+                match acceptor {
+                    Some(acceptor) => {
+                        axum::serve(
+                            tls::TlsListener::new(listener, acceptor),
+                            tls::with_https_scheme(app_for(None, state)),
+                        )
+                        .with_graceful_shutdown(wait_for_shutdown(stop))
+                        .await
+                    }
+                    None => {
+                        axum::serve(listener, app_for(None, state))
+                            .with_graceful_shutdown(wait_for_shutdown(stop))
+                            .await
+                    }
+                }
             });
         }
         for (listener, _bound, port) in extra {
             let stop = stop_rx.clone();
             let state = state.clone();
+            let acceptor = tls_acceptor.clone();
             serving.spawn(async move {
-                axum::serve(listener, app_for(Some(port), state))
-                    .with_graceful_shutdown(wait_for_shutdown(stop))
-                    .await
+                match acceptor {
+                    Some(acceptor) => {
+                        axum::serve(
+                            tls::TlsListener::new(listener, acceptor),
+                            tls::with_https_scheme(app_for(Some(port), state)),
+                        )
+                        .with_graceful_shutdown(wait_for_shutdown(stop))
+                        .await
+                    }
+                    None => {
+                        axum::serve(listener, app_for(Some(port), state))
+                            .with_graceful_shutdown(wait_for_shutdown(stop))
+                            .await
+                    }
+                }
             });
         }
 
@@ -1038,7 +1162,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
         }
 
         fn config(args: &[&str], env_addr: Option<&str>, env_root: Option<&Path>) -> Config {
-            from_parts(&flags(args), env_addr, env_root)
+            from_parts(&flags(args), env_addr, env_root, None, None)
                 .unwrap_or_else(|err| panic!("`{args:?}` resolves: {err}"))
         }
 
@@ -1141,7 +1265,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             // Unusable values stay errors that name the accepted spellings, instead of
             // falling back to the default bind.
             assert_eq!(
-                from_parts(&Flags::default(), Some("[not-an-ip]"), None)
+                from_parts(&Flags::default(), Some("[not-an-ip]"), None, None, None)
                     .err()
                     .as_deref(),
                 Some(
@@ -1151,7 +1275,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             );
             // Unbalanced brackets carry a colon, so they are a bad `host:port`.
             assert_eq!(
-                from_parts(&flags(&["--addr", "[::1"]), None, None)
+                from_parts(&flags(&["--addr", "[::1"]), None, None, None, None)
                     .err()
                     .as_deref(),
                 Some(
@@ -1160,7 +1284,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             );
             // The whole point of the brackets: an unbracketed IPv6 plus a port is
             // ambiguous, so it is refused rather than re-split.
-            assert!(from_parts(&flags(&["--addr", "::1:8000"]), None, None).is_err());
+            assert!(from_parts(&flags(&["--addr", "::1:8000"]), None, None, None, None).is_err());
         }
 
         #[test]
@@ -1174,6 +1298,47 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
                 Some(Path::new("/from/env")),
             );
             assert_eq!(from_cli.database_root, PathBuf::from("/from/cli"));
+        }
+
+        #[test]
+        fn tls_needs_both_halves_and_flags_beat_the_environment() {
+            // Neither alone can handshake, so each half on its own is a usage error.
+            assert!(
+                from_parts(&flags(&["--tls-cert", "/cert.pem"]), None, None, None, None,).is_err()
+            );
+            assert!(
+                from_parts(&flags(&["--tls-key", "/key.pem"]), None, None, None, None,).is_err()
+            );
+
+            // Flags and environment compose per half, with the flag winning each one.
+            let from_env = from_parts(
+                &Flags::default(),
+                None,
+                None,
+                Some(Path::new("/env/cert.pem")),
+                Some(Path::new("/env/key.pem")),
+            )
+            .expect("both environment halves resolve");
+            assert_eq!(
+                from_env.tls,
+                Some(TlsSettings::new("/env/cert.pem", "/env/key.pem"))
+            );
+
+            let mixed = from_parts(
+                &flags(&["--tls-key", "/flag/key.pem"]),
+                None,
+                None,
+                Some(Path::new("/env/cert.pem")),
+                Some(Path::new("/env/key.pem")),
+            )
+            .expect("a flag half + an environment half resolve");
+            assert_eq!(
+                mixed.tls,
+                Some(TlsSettings::new("/env/cert.pem", "/flag/key.pem"))
+            );
+
+            // No key/cert pair at all is still the plain-HTTP default.
+            assert!(config(&[], None, None).tls.is_none());
         }
 
         #[test]
@@ -1203,7 +1368,9 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             );
             assert!(parse_flags(&owned(&["--port", "99999"])).is_err());
             // A non-numeric address stays an error rather than silently defaulting.
-            assert!(from_parts(&Flags::default(), Some("not an address"), None).is_err());
+            assert!(
+                from_parts(&Flags::default(), Some("not an address"), None, None, None).is_err()
+            );
         }
 
         // -------------------------------------------------------------------
@@ -1263,6 +1430,8 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             // stops compiling, and a literal that drifts from it fails here.
             assert!(HELP.contains("TYPECRATE_SERVICES_ADDR"));
             assert!(HELP.contains("TYPECRATE_SERVICES_DATABASE_ROOT"));
+            assert!(HELP.contains("TYPECRATE_SERVICES_TLS_CERT"));
+            assert!(HELP.contains("TYPECRATE_SERVICES_TLS_KEY"));
             assert!(HELP.contains(&format!("    {LEVEL_ENV} ")));
         }
 
@@ -1389,7 +1558,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             let local: SocketAddr = "0.0.0.0:8000".parse().unwrap();
             let lan = IpAddr::from([192, 168, 1, 20]);
             assert_eq!(
-                banner_lines(local, Some(lan)),
+                banner_lines("http", local, Some(lan)),
                 vec![
                     "  playground:       http://127.0.0.1:8000/",
                     "  endpoint list:    http://127.0.0.1:8000/v1/services/routes",
@@ -1405,7 +1574,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             // a made-up address, and the note line still says why it may not work.
             let local: SocketAddr = "0.0.0.0:8000".parse().unwrap();
             assert_eq!(
-                banner_lines(local, None),
+                banner_lines("http", local, None),
                 vec![
                     "  playground:       http://127.0.0.1:8000/",
                     "  endpoint list:    http://127.0.0.1:8000/v1/services/routes",
@@ -1419,7 +1588,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
         fn a_loopback_bind_says_what_is_not_reachable_and_what_to_pass() {
             let local: SocketAddr = "127.0.0.1:4321".parse().unwrap();
             assert_eq!(
-                banner_lines(local, None),
+                banner_lines("http", local, None),
                 vec![
                     "  playground:       http://127.0.0.1:4321/",
                     "  endpoint list:    http://127.0.0.1:4321/v1/services/routes",
@@ -1436,7 +1605,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             let local: SocketAddr = "192.168.1.20:8000".parse().unwrap();
             let other = IpAddr::from([10, 0, 0, 5]);
             assert_eq!(
-                banner_lines(local, Some(other)),
+                banner_lines("http", local, Some(other)),
                 vec![
                     "  playground:       http://192.168.1.20:8000/",
                     "  endpoint list:    http://192.168.1.20:8000/v1/services/routes",
@@ -1451,13 +1620,40 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             let local: SocketAddr = "[::]:7007".parse().unwrap();
             let lan = IpAddr::from([10, 0, 0, 5]);
             assert_eq!(
-                banner_lines(local, Some(lan)),
+                banner_lines("http", local, Some(lan)),
                 vec![
                     "  playground:       http://[::1]:7007/",
                     "  endpoint list:    http://[::1]:7007/v1/services/routes",
                     "  other devices:    http://10.0.0.5:7007/",
                     NOTE_LINE,
                 ]
+            );
+        }
+
+        #[test]
+        fn an_https_start_reports_https_urls() {
+            let local: SocketAddr = "127.0.0.1:8000".parse().unwrap();
+            let lines = banner_lines("https", local, None);
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("https://127.0.0.1:8000/")),
+                "the playground line is not https: {lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("https://127.0.0.1:8000/v1/services/routes")),
+                "the listing line is not https: {lines:?}"
+            );
+
+            let extra = extra_listener_lines(
+                "https",
+                &[(local, vec!["GET /v1/services/health".to_owned()])],
+            );
+            assert!(
+                extra[0].contains("https://127.0.0.1:8000"),
+                "a declared listener URL lost its https scheme: {extra:?}"
             );
         }
 
@@ -1534,7 +1730,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
         #[test]
         fn no_declared_port_prints_no_extra_banner_line() {
             let none: Vec<String> = Vec::new();
-            assert_eq!(extra_listener_lines(&[]), none);
+            assert_eq!(extra_listener_lines("http", &[]), none);
         }
 
         #[test]
@@ -1544,7 +1740,10 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             // an extra listener does not serve.
             let wildcard: SocketAddr = "0.0.0.0:8010".parse().unwrap();
             assert_eq!(
-                extra_listener_lines(&[(wildcard, vec!["GET /v1/services/health".to_owned()])]),
+                extra_listener_lines(
+                    "http",
+                    &[(wildcard, vec!["GET /v1/services/health".to_owned()])]
+                ),
                 vec!["  listener 8010:    http://127.0.0.1:8010 - GET /v1/services/health"]
             );
 
@@ -1552,10 +1751,13 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
             // host bind is reported as itself (127.0.0.1 would be refused there).
             let lan: SocketAddr = "192.168.1.20:9000".parse().unwrap();
             assert_eq!(
-                extra_listener_lines(&[
-                    (wildcard, vec!["GET /a".to_owned(), "POST /b".to_owned()]),
-                    (lan, vec![]),
-                ]),
+                extra_listener_lines(
+                    "http",
+                    &[
+                        (wildcard, vec!["GET /a".to_owned(), "POST /b".to_owned()]),
+                        (lan, vec![]),
+                    ]
+                ),
                 vec![
                     "  listener 8010:    http://127.0.0.1:8010 - GET /a, POST /b",
                     "  listener 9000:    http://192.168.1.20:9000 - no declared route",

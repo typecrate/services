@@ -811,24 +811,30 @@ async fn the_listing_reports_the_three_harness_rows_first_and_as_any() {
         })
         .collect();
 
-    // The harness rows come FIRST because that is the scanner's byte-wise order of the route-file
-    // paths (`packages/typecrate/harness/...` < `packages/typecrate/services/...`).
-    assert_eq!(&rows[..HARNESS_ROWS.len()], &HARNESS_ROWS[..]);
+    // The harness rows keep their route-file order and are contiguous in the listing; the Comfy
+    // bridge sorts before them because `packages/typecrate/comfy/...` < `packages/typecrate/harness/...`.
+    let harness_rows: Vec<(&str, &str, &str)> = rows
+        .iter()
+        .copied()
+        .filter(|(_, path, _)| path.starts_with("/v1/harness"))
+        .collect();
     assert_eq!(
-        rows.iter()
-            .filter(|(_, path, _)| path.starts_with("/v1/harness"))
-            .count(),
-        3,
-        "the bridge registers exactly three paths: {rows:?}"
+        &harness_rows[..],
+        &HARNESS_ROWS[..],
+        "the bridge registers exactly the three harness paths: {rows:?}"
     );
-    // And the bridge declares no `, port:` trailer, so its rows are the first THREE rows of the
-    // listing and none of them carries a `port` key: the whole harness surface belongs to the
-    // DEFAULT listener, i.e. to the `app()` router this file serves. The one ported row this build
-    // compiles in (the `health` sample on 8010) is therefore NOT one of the bridge's paths, and
-    // the extra listener holds no harness route at all - pinned over a socket by
+    // And the bridge declares no `, port:` trailer, so none of its rows carries a `port` key: the
+    // whole harness surface belongs to the DEFAULT listener, i.e. to the `app()` router this file
+    // serves. The ported rows this build compiles in (Comfy on 9000/9300/9350, the `health` sample
+    // on 8010) are therefore NOT the bridge's paths, and the extra listeners hold no harness route
+    // at all - pinned over a socket by
     // `tests/server_http.rs::a_port_listener_serves_only_the_groups_that_declare_it`, which asserts
     // that listener 404s `/v1/harness` without an `allow` header.
-    for row in listed_rows.iter().take(HARNESS_ROWS.len()) {
+    for row in listed_rows.iter().filter(|row| {
+        row["path"]
+            .as_str()
+            .is_some_and(|path| path.starts_with("/v1/harness"))
+    }) {
         assert!(
             row.get("port").is_none(),
             "a harness row declares a listener, which the bridge never does: {row}"

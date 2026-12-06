@@ -74,11 +74,15 @@ use crate::logging::REQUEST_TARGET;
 /// describe the same bytes.
 pub const REQUEST_LOG_PREFIX: &str = "Incoming request: ";
 
-/// The scheme every rebuilt URL carries. This server has exactly one kind of listener - a plain
-/// `tokio::net::TcpListener` served by `axum::serve`, with no TLS and no proxy tier in front of
-/// it - so `http` is a fact here rather than the guess the TypeScript's `x-forwarded-proto`
-/// handling has to make.
-const REQUEST_LOG_SCHEME: &str = "http";
+/// The scheme an origin-form request is rebuilt with when no front tells us otherwise.
+///
+/// A plain listener is HTTP; a TLS listener stamps `X-Forwarded-Proto: https` in
+/// [`crate::server::tls::with_https_scheme`], and an external reverse proxy/tunnel
+/// stamps the same header. Reading it here keeps the parity line honest in all
+/// three deployments instead of printing `http://` for an HTTPS connection.
+const DEFAULT_REQUEST_LOG_SCHEME: &str = "http";
+/// The header a TLS listener or reverse proxy uses to state the client-facing scheme.
+const FORWARDED_PROTO_HEADER: &str = "x-forwarded-proto";
 
 /// The line for one request: `Incoming request: [<METHOD>] <URL as this server saw it>`.
 ///
@@ -142,8 +146,34 @@ fn requested_url(request: &Request) -> String {
         // `to_str()` covers the only failure a `Host` can be: non-ASCII bytes. It is read as
         // "no usable authority" rather than guessed at from the socket, because the socket's
         // bind address (`0.0.0.0:8000`) is not a URL the client dialed.
-        Some(host) if !host.is_empty() => format!("{REQUEST_LOG_SCHEME}://{host}{target}"),
+        Some(host) if !host.is_empty() => {
+            format!("{}://{host}{target}", request_scheme(request))
+        }
         _ => target.to_owned(),
+    }
+}
+
+/// The client-facing scheme for an origin-form target.
+///
+/// First comma-separated `X-Forwarded-Proto` token wins (later tokens are the
+/// proxy hops), and only `http`/`https` are accepted; anything else falls back to
+/// `http`, the plain listener's own answer. This is shape-only trust: the line is
+/// diagnostics, and the header is written by the listener or the proxy in front of
+/// it, never read back into a response.
+fn request_scheme(request: &Request) -> &'static str {
+    let Some(first) = request
+        .headers()
+        .get(FORWARDED_PROTO_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+    else {
+        return DEFAULT_REQUEST_LOG_SCHEME;
+    };
+    if first.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        DEFAULT_REQUEST_LOG_SCHEME
     }
 }
 
@@ -315,6 +345,34 @@ mod tests {
         assert_eq!(
             request_log_line(&request),
             "Incoming request: [GET] /v1/services/health"
+        );
+    }
+
+    /// A TLS listener stamps `X-Forwarded-Proto: https`; the line must report the scheme the
+    /// client used, not the scheme of the plain socket underneath.
+    #[test]
+    fn a_forwarded_https_scheme_is_reported_in_the_url() {
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/services/health")
+            .header(header::HOST, "127.0.0.1:8000")
+            .header(FORWARDED_PROTO_HEADER, "https, http");
+        let request = builder.body(Body::empty()).expect("a request");
+        assert_eq!(
+            request_log_line(&request),
+            "Incoming request: [GET] https://127.0.0.1:8000/v1/services/health"
+        );
+
+        // Unrecognized values fall back to the plain listener's scheme.
+        builder = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/services/health")
+            .header(header::HOST, "127.0.0.1:8000")
+            .header(FORWARDED_PROTO_HEADER, "ftp");
+        let request = builder.body(Body::empty()).expect("a request");
+        assert_eq!(
+            request_log_line(&request),
+            "Incoming request: [GET] http://127.0.0.1:8000/v1/services/health"
         );
     }
 }

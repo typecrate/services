@@ -1025,12 +1025,13 @@ fn the_generated_endpoint_listing_names_the_same_modules_in_the_same_order() {
 // T6: the route tree that lives in ANOTHER package of the repository.
 // ---------------------------------------------------------------------------
 
-/// The `/v1/harness` bridge (`packages/typecrate/harness/endpoint/harness/harness-route.rs`) is the
-/// first route file discovered OUTSIDE this package, which is what makes the repository-root default
-/// (R2) load-bearing rather than incidental: a scan rooted at `packages/typecrate/services` compiles
-/// this crate happily and simply never mounts the harness. The provider bridge
-/// (`packages/typecrate/provider/endpoint/provider/provider-route.rs`) is the SECOND such tree, and
-/// the ordering assertion below pins both foreign paths in byte-wise order.
+/// The `/v1/comfy` bridge (`packages/typecrate/comfy/endpoint/comfy/comfy-route.rs`), the
+/// `/v1/harness` bridge (`packages/typecrate/harness/endpoint/harness/harness-route.rs`) and the
+/// provider bridge (`packages/typecrate/provider/endpoint/provider/provider-route.rs`) are the
+/// route files discovered OUTSIDE this package, which is what makes the repository-root default
+/// (R2) load-bearing rather than incidental: a scan rooted at `packages/typecrate/services`
+/// compiles this crate happily and simply never mounts them. The ordering assertion below pins
+/// all three foreign paths in byte-wise order.
 ///
 /// Nothing here hardcodes the generated identifier - it is read out of the report and re-checked
 /// against the naming rules. What is asserted about the generated text is that the header map, the
@@ -1041,6 +1042,7 @@ fn the_generated_endpoint_listing_names_the_same_modules_in_the_same_order() {
 #[test]
 fn the_harness_bridge_in_another_package_is_discovered_and_registered() {
     // The scan-root-relative path, i.e. the sort key AND the identity this test is about.
+    const COMFY_ROUTE: &str = "packages/typecrate/comfy/endpoint/comfy/comfy-route.rs";
     const HARNESS_ROUTE: &str = "packages/typecrate/harness/endpoint/harness/harness-route.rs";
 
     // The default root, resolved exactly as `build.rs` resolves it with no env override.
@@ -1093,21 +1095,22 @@ fn the_harness_bridge_in_another_package_is_discovered_and_registered() {
         "the report's relative path is the on-disk path from the scan root"
     );
 
-    // Deterministic order (R1): `packages/typecrate/h…` sorts before `packages/typecrate/p…`, which
-    // sorts before `packages/typecrate/s…`, so the harness bridge is registered FIRST, then the
-    // provider bridge, then this package's own trees - the exact order
-    // `tests/server_http.rs::route_table` pins.
-    assert_eq!(report.routes[0].relative_path, HARNESS_ROUTE);
+    // Deterministic order (R1): `packages/typecrate/c…` sorts before `packages/typecrate/h…`,
+    // which sorts before `packages/typecrate/p…`, which sorts before `packages/typecrate/s…`, so
+    // the Comfy bridge is registered FIRST, then the harness, then the provider, then this
+    // package's own trees - the exact order `tests/server_http.rs::route_table` pins.
+    assert_eq!(report.routes[0].relative_path, COMFY_ROUTE);
+    assert_eq!(report.routes[1].relative_path, HARNESS_ROUTE);
     let after_bridge: Vec<&str> = report
         .routes
         .iter()
-        .skip(1)
+        .skip(2)
         .map(|route| route.relative_path.as_str())
         .collect();
     assert_eq!(
         after_bridge,
         [
-            // The second FOREIGN tree: the provider bridge lives in `packages/typecrate/provider`,
+            // The third FOREIGN tree: the provider bridge lives in `packages/typecrate/provider`,
             // i.e. between the harness and this package's `examples/` trees in byte-wise order.
             "packages/typecrate/provider/endpoint/provider/provider-route.rs",
             "packages/typecrate/services/examples/endpoints/echo/echo-route.rs",

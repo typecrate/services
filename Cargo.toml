@@ -90,8 +90,13 @@ typecrate-harness = { path = "../harness" }
 # tokio-util/futures-util - all already in this graph at the same versions, which is why adding this
 # line adds no new crate to `Cargo.lock`, only the two path entries).
 typecrate-provider = { path = "../provider" }
-# The log surface (the "output all logs" half of this crate). `tracing` is here because the
-# `typecrate-provider` tasks this binary links already log through its facade
+# The `/v1/comfy` surface. `packages/typecrate/comfy/endpoint/comfy/comfy-route.rs`
+# is a discovered route file, i.e. a module of THIS crate, and it calls
+# `typecrate_comfy::service::dispatch` - so the Comfy library has to link here.
+# The edge points one way only: `typecrate-comfy` lists no path dependencies, so
+# this cannot form a cycle.
+typecrate-comfy = { path = "../comfy" }
+# The log surface (the "output all logs" half of this crate). `tracing` is here because the# `typecrate-provider` tasks this binary links already log through its facade
 # (`provider/src/serve.rs` / `client.rs` / `transport.rs` / `vault.rs`) and, with NO
 # `tracing::Subscriber` installed anywhere in the process, every one of those events was being
 # thrown away. `src/logging.rs` installs the subscriber; `src/server/request_log.rs` emits the
@@ -110,11 +115,21 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 # resolvable if a future `tracing` release reshuffles its re-export list, and it adds no crate
 # either: `tracing` already resolves `tracing-core` 0.1.36 in this lock.
 tracing-core = { version = "0.1", default-features = false, features = ["std"] }
+# Optional TLS termination (`--tls-cert`/`--tls-key`). `rustls` is already in this
+# workspace's lock through the Comfy cloud websocket stack, and `ring` is the
+# provider that stack compiles, so these lines add no new crate to the build -
+# they only name the server-side surface the listener wrapper needs. The PEM
+# parsing lives in `rustls-pki-types` (also already in the lock), so no
+# `rustls-pemfile` dependency is needed.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+rustls-pki-types = "1"
 
 [dev-dependencies]
 # tests/server_http.rs dials the real listener over a real TCP socket; no stubbed
-# transport. No TLS feature: every test URL is http://127.0.0.1:<ephemeral>.
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+# transport. `rustls-tls` is for tests/tls.rs, which completes a real HTTPS
+# handshake against the TLS listener; the plain tests still use http://.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # `ignore` is a BUILD dependency for build.rs, but tests/discovery.rs (T11) compiles
 # `build_support/` into the TEST crate with `#[path]` (a build script has no rlib an
 # integration test can link), and a build-dependency is not visible to any other

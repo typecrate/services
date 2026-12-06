@@ -73,6 +73,13 @@ mod request_log;
 // embedder gets the line by calling `app_for`, which is where the parity rules live.
 pub use request_log::REQUEST_LOG_PREFIX;
 
+// Optional TLS termination for the executable's listeners. The router factory itself stays
+// transport-agnostic (an embedder may serve it on a plain listener, a TLS listener, or not at
+// all); this module is the reusable listener/PEM wrapper the binary installs when
+// `--tls-cert`/`--tls-key` are given, plus the `X-Forwarded-Proto: https` stamp that makes the
+// request log and the Comfy redirect tier see the client-facing scheme.
+pub mod tls;
+
 /// Upper bound on a request body, applied as an axum layer so an oversized payload
 /// is refused (413) before any endpoint parses it. The contract endpoints exchange
 /// small JSON objects, and a POST body is attacker-controlled, so the cap is a
@@ -764,12 +771,17 @@ mod tests {
     const SHARED_PATH: &str = "/v1/services/health";
 
     /// The ports the tree declares (in ascending order, the order `declared_ports()`
-    /// promises): 8010 is the `examples/endpoints/health/health-route.rs` group, 8800 is the
-    /// four `/providers/private/v1` groups of the foreign route file
-    /// `packages/typecrate/provider/endpoint/provider/provider-route.rs`. `AN_UNDECLARED_PORT`
-    /// is a port NOTHING declares: 8011 appears in a `service_routes!` probe inside
-    /// `src/server/metadata.rs`'s own tests, which is not part of the discovered table, so
-    /// `declared_ports()` cannot report it.
+    /// promises): 8010 is the `examples/endpoints/health/health-route.rs` group, 8800 is
+    /// the four `/providers/private/v1` groups of the foreign route file
+    /// `packages/typecrate/provider/endpoint/provider/provider-route.rs`, and 9000/9300/9350
+    /// are the three listener groups of the foreign route file
+    /// `packages/typecrate/comfy/endpoint/comfy/comfy-route.rs`.
+    /// `AN_UNDECLARED_PORT` is a port NOTHING declares: 8011 appears in a
+    /// `service_routes!` probe inside `src/server/metadata.rs`'s own tests, which is not
+    /// part of the discovered table, so `declared_ports()` cannot report it.
+    const COMFY_GATEWAY_PORT: u16 = 9000;
+    const COMFY_CLOUD_PORT: u16 = 9300;
+    const COMFY_WORKFLOWS_PORT: u16 = 9350;
     const DECLARED_PORT: u16 = 8010;
     const PROVIDER_PORT: u16 = 8800;
     const AN_UNDECLARED_PORT: u16 = 8011;
@@ -852,18 +864,46 @@ mod tests {
     /// from: every ported row's port is in it, and the default listener is not.
     #[test]
     fn declared_ports_is_exactly_the_set_of_ports_the_route_tree_declares() {
-        // Today's tree declares exactly two ports: the `port: 8010` group of
-        // `examples/endpoints/health/health-route.rs`, and the four `port: 8800` groups of the
-        // foreign route file `packages/typecrate/provider/endpoint/provider/provider-route.rs`.
-        // Adding or removing a `, port:` group is therefore an explicit edit here, not a silent
-        // drift. Ascending, because that is the order `declared_ports()` promises the bin binds.
-        assert_eq!(declared_ports(), vec![DECLARED_PORT, PROVIDER_PORT]);
+        // Today's tree declares exactly five ports: the three Comfy listener groups (9000 is
+        // the gateway plus the preferences row, 9300 the cloud worker, 9350 the workflows
+        // collection worker), the `port: 8010` health group, and the four `port: 8800`
+        // provider groups. Adding or removing a `, port:` group is therefore an explicit edit
+        // here, not a silent drift. Ascending, because that is the order `declared_ports()`
+        // promises the bin binds.
+        assert_eq!(
+            declared_ports(),
+            vec![
+                DECLARED_PORT,
+                PROVIDER_PORT,
+                COMFY_GATEWAY_PORT,
+                COMFY_CLOUD_PORT,
+                COMFY_WORKFLOWS_PORT
+            ]
+        );
         // Derived, and from the same table `GET /v1/services/routes` serialises.
         let rows = crate::route_metadata();
         assert_eq!(declared_ports(), ports_from_metadata(&rows));
-        // Exactly one row declares 8010 and exactly four declare 8800 (the provider mount lists
-        // one row per group); every other row belongs to the default listener, so nothing is
-        // served on a listener `declared_ports()` did not report.
+        // Exactly three rows declare the Comfy gateway, one the cloud worker, one the workflows
+        // worker, one 8010 and four 8800; every other row belongs to the default listener, so
+        // nothing is served on a listener `declared_ports()` did not report.
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.port == Some(COMFY_GATEWAY_PORT))
+                .count(),
+            3
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.port == Some(COMFY_CLOUD_PORT))
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.port == Some(COMFY_WORKFLOWS_PORT))
+                .count(),
+            1
+        );
         assert_eq!(
             rows.iter()
                 .filter(|row| row.port == Some(DECLARED_PORT))
@@ -878,7 +918,7 @@ mod tests {
         );
         assert_eq!(
             rows.iter().filter(|row| row.port.is_none()).count(),
-            rows.len() - 5
+            rows.len() - 10
         );
     }
 
