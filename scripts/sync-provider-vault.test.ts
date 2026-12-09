@@ -59,6 +59,8 @@ import {
     resolveRepoRoot,
     resolveVaultPaths,
     syncProviderVault,
+    syncServiceVaults,
+    COMFY_VAULT_CONSUMER,
     VAULT_CONSUMER,
     vaultExportScript,
     type ChildRun,
@@ -342,6 +344,42 @@ describe('syncProviderVault — the branch contract of the wired pre-step', () =
         expect(probe.runs).toEqual([]);
         expect(probe.log).toEqual([]);
         expect(probe.error).toEqual([`${REFUSAL} ${vaultExportScript(root)} is missing although ${join(paths.vaultPackageDir, 'package.json')} is present — refusing to start cargo on a possibly stale artifact; regenerate with ${REGEN}`]);
+    });
+});
+
+describe('syncServiceVaults — every artifact the services host reads', () => {
+    it('exports agentic-provider then comfy-dashboard, one success line per artifact', () => {
+        const root = freshRoot('service-both');
+        const provider = resolveVaultPaths(root);
+        const comfy = resolveVaultPaths(root, COMFY_VAULT_CONSUMER);
+        const children: ChildRun[] = [
+            { code: 0, stdout: `${summaryLine('unchanged', provider.artifact, 14779)}\n`, stderr: '' },
+            { code: 0, stdout: `${summaryLine('written', comfy.artifact, 1090)}\n`, stderr: '' }
+        ];
+        const runs: Array<{ command: string; args: readonly string[]; options: RunOptions }> = [];
+        const log: string[] = [];
+        const error: string[] = [];
+        const deps: SyncDeps = {
+            isFile: (path) => [join(root, 'config', 'vault', 'package.json'), vaultExportScript(root)].includes(path),
+            run: (command, args, options) => {
+                runs.push({ command, args, options });
+                return children[runs.length - 1]!;
+            },
+            log: (line) => log.push(line),
+            error: (line) => error.push(line)
+        };
+
+        expect(COMFY_VAULT_CONSUMER).toBe('comfy-dashboard');
+        expect(syncServiceVaults(root, deps)).toBe(0);
+        expect(runs.map((run) => run.args.slice(2))).toEqual([
+            ['--consumer', 'agentic-provider'],
+            ['--consumer', 'comfy-dashboard']
+        ]);
+        expect(log).toEqual([
+            `${LOG} artifact unchanged: ${provider.artifact} (14779 bytes) — the Rust process loads it once, on first use`,
+            `${LOG} artifact written: ${comfy.artifact} (1090 bytes) — the Rust process loads it once, on first use`
+        ]);
+        expect(error).toEqual([]);
     });
 });
 

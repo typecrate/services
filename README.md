@@ -43,7 +43,7 @@ packages/typecrate/services/
   tests/server_process.rs   # the executable as a process: the request line on ITS stdout, and RUST_LOG
   tests/server_http.rs      # real-TCP HTTP tests of the exact library router
   scripts/discover-services.ts # pre-step: tree-shape snapshot -> Temp/ watched file
-  scripts/sync-provider-vault.ts # pre-step: re-export the vault artifact the provider loads
+  scripts/sync-provider-vault.ts # pre-step: re-export both vault artifacts (provider + comfy spawner registry)
   scripts/check-playground.ts  # optional jsdom check of the embedded browser surface
 ```
 
@@ -927,7 +927,8 @@ the explicit re-scan, neither of them a `cargo clean` and neither a daemon:
 This section tracks the **route table** only. The two verbs that boot the server,
 `start` and `run-native`, chain one more pre-step after this one,
 `vite-node scripts/sync-provider-vault.ts`, which keeps the endpoint
-**configuration** current instead: it is unrelated to the scan, touches none of the
+**configuration** current instead: it re-exports the provider vault and the
+embedded Comfy spawner registry, is unrelated to the scan, touches none of the
 watches above, and re-runs nothing here (see [Scripts](#scripts)).
 
 The caveat that comes with a recursive directory watch: keep generated output out of
@@ -1108,7 +1109,7 @@ files compile into this crate.
 | Script | Command | Gate |
 | --- | --- | --- |
 | `discover` | `vite-node scripts/discover-services.ts` | native: rewrites the watched discovery snapshot (`--force`, `--print`) || `build` | `vite-node scripts/discover-services.ts && cargo build --release --locked` | native: rlib + the server executable |
-| `start`, `run-native` | `vite-node scripts/discover-services.ts && vite-node scripts/sync-provider-vault.ts && cargo run --bin typecrate-services-server --locked --` | native: re-syncs the vault artifact, then boots; forwards everything after `npm … --` |
+| `start`, `run-native` | `vite-node scripts/discover-services.ts && vite-node scripts/sync-provider-vault.ts && cargo run --bin typecrate-services-server --locked --` | native: re-syncs both vault artifacts, then boots; forwards everything after `npm … --` |
 | `check` | `vite-node scripts/discover-services.ts && cargo check --workspace --all-targets --locked` | native |
 | `check:ui` | `vite-node scripts/check-playground.ts` | **optional**, JS: drives the embedded page in jsdom (the workspace root's copy; `--base <origin>` runs the same suite against a live server). Not part of `verify`, which stays JS-free |
 | `test` | `vite-node scripts/discover-services.ts && cargo test --workspace --locked` | native: unit + discovery + real-socket HTTP |
@@ -1126,30 +1127,36 @@ with `cargo generate-lockfile`.
 
 `start` and `run-native` run one pre-step beyond discovery, `scripts/sync-provider-vault.ts`,
 and it is the one the stale-endpoint report came from: this server's endpoint
-configuration is **derived output, not a source**. The compiled-in provider never
-reads `config/vault/src/**` — it loads
+configuration is **derived output, not a source**. The pre-step exports two scopes:
+`agentic-provider` for the compiled-in provider, and `comfy-dashboard` for the
+embedded `/v1/comfy` bridge's spawner registry. The provider never reads
+`config/vault/src/**` — it loads
 `config/vault/generated/agentic-provider.json`, the git-ignored artifact
 `config/vault/scripts/export-vault.ts` writes, exactly once per process
 (`packages/typecrate/provider/src/serve.rs:192-195` `DEFAULT_VAULT_ARTIFACT`,
 `serve.rs:415-436` `OnceLock`). Nothing used to run that export automatically, so a
 fresh start served the endpoint pool of the **last** export however much the vault had
-changed since — a stale derived artifact, not a cache. The pre-step regenerates it
-before cargo runs, with exactly the command the Rust refusal prints
-(`serve.rs:200-201` `REGENERATION_COMMAND`, `--consumer agentic-provider`) and with
+changed since — a stale derived artifact, not a cache. The Comfy bridge has the same
+lifecycle with `config/vault/generated/comfy-dashboard.json`
+(`packages/typecrate/comfy/src/config.rs:64-67`), which used to be refreshed only by
+`@typecrate/comfy start`; a services start now refreshes both. The pre-step regenerates
+them before cargo runs, with exactly the commands the Rust refusals print
+(`serve.rs:200-201` `REGENERATION_COMMAND`, `--consumer agentic-provider`;
+`packages/typecrate/comfy/src/config.rs:55-56`, `--consumer comfy-dashboard`) and with
 two flags left out on purpose: no `--check` (a fresh clone has no `generated/`, where
 `--check` reports `missing` and exits 1 — the plain export creates the file instead),
 no `--public-only` (it strips every secret slot into the same path). The exporter is
 pure and write-if-changed (`config/vault/scripts/export-vault.ts:445-450`), so a
-current tree costs one child process and leaves the artifact's mtime untouched.
+current tree costs two child processes and leaves both artifacts' mtimes untouched.
 
 The exit codes are the point: **0** when `config/vault/package.json` is absent —
 a standalone/cargo-only checkout of this package ships no vault toolchain at all, so
 the step prints one line and cargo proceeds — and **1** when the vault **is** present
-and the export fails, which stops the `&&` chain before cargo can bind a port on a
+and either export fails, which stops the `&&` chain before cargo can bind a port on a
 known-stale artifact: a fresh `start` can therefore never boot on endpoint
 configuration the vault has changed under it. `build`, `check`, `test`, `verify` and
 `check:ui` deliberately do not run it, because none of them boots a server that reads
-the artifact. How the vault itself works — scopes, consumers, the artifact shape — is
+either artifact. How the vault itself works — scopes, consumers, the artifact shape — is
 `config/vault/knowledge.md`'s territory, not this README's.
 
 ## Scope and parity gaps

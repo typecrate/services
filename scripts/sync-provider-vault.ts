@@ -21,10 +21,19 @@
 //     truth, so a fresh checkout cannot silently serve a missing or wrong-base page".
 //     That is exactly this gap, one layer down.
 //
-// WHAT it runs: `config/vault/scripts/export-vault.ts --consumer agentic-provider`,
-// i.e. the same command the Rust side prints in every refusal (`serve.rs:200-201`
-// `REGENERATION_COMMAND`, reproduced verbatim below as the exported
-// `REGENERATION_COMMAND`, with the scope itself pinned as `VAULT_CONSUMER`).
+// WHAT it runs: `config/vault/scripts/export-vault.ts` for BOTH consumer scopes the
+// services process serves:
+//   * `agentic-provider`  → `generated/agentic-provider.json` (the compiled-in provider);
+//   * `comfy-dashboard`   → `generated/comfy-dashboard.json` (the embedded Comfy bridge,
+//     `packages/typecrate/comfy/src/config.rs:64-67` `DEFAULT_VAULT_ARTIFACT`).
+// The provider command is the same one the Rust side prints in every refusal
+// (`serve.rs:200-201` `REGENERATION_COMMAND`, reproduced verbatim below as the exported
+// `REGENERATION_COMMAND`, with the scope itself pinned as `VAULT_CONSUMER`); the Comfy
+// scope is the command that crate's own refusal prints (`src/config.rs:55-56`).
+// The Comfy artifact used to be refreshed only by `@typecrate/comfy start`, so a
+// `yarn start-rust` process kept serving the spawner list of the LAST comfy export
+// (exactly how a retired `TheoXyZComfy` URL survived in `modal.ts`). Exporting it here
+// makes every start of the services host use the current `COMFY_CLOUD_SERVICE_ENDPOINTS`.
 // Two flags are deliberately NOT passed:
 //   * `--check`  — on a fresh clone `generated/` does not exist, `--check` reports
 //     `missing` and exits 1 (export-vault.ts:452-456), so a start step must never use
@@ -35,8 +44,8 @@
 // The export is pure: no network, no `process.env`, no clock
 // (config/vault/src/vault/snapshot.ts:6-8,140-142, enforced by purity.test.ts:48-60),
 // and it is write-if-changed (export-vault.ts:445-450), so running it on every start
-// costs one child process and touches the artifact's mtime only when the bytes really
-// changed.
+// costs one child process per scope and touches each artifact's mtime only when its
+// bytes really changed.
 //
 // -----------------------------------------------------------------------------
 // FAILURE SEMANTICS (deliberate, and the whole point of the file)
@@ -84,6 +93,34 @@ export const VAULT_CONSUMER = 'agentic-provider';
 /** The command the Rust refusal prints, reused here so the fix is spelled identically. */
 export const REGENERATION_COMMAND = 'yarn workspace @config/vault export -- --consumer agentic-provider';
 /**
+ * The embedded Comfy bridge's scope. `packages/typecrate/comfy/src/config.rs:55-67`
+ * pins the same id and artifact name; `start`/`run-native` must refresh it too or the
+ * services host keeps serving the previous `COMFY_CLOUD_SERVICE_ENDPOINTS` snapshot.
+ */
+export const COMFY_VAULT_CONSUMER = 'comfy-dashboard';
+/** The command the Comfy crate's refusal prints (`src/config.rs:55-56`). */
+export const COMFY_REGENERATION_COMMAND = 'yarn workspace @config/vault export -- --consumer comfy-dashboard';
+
+/** One derived artifact + the command that regenerates it. */
+export type VaultTarget = {
+    consumer: string;
+    regenerationCommand: string;
+};
+
+const PROVIDER_TARGET: VaultTarget = {
+    consumer: VAULT_CONSUMER,
+    regenerationCommand: REGENERATION_COMMAND
+};
+
+/**
+ * Every vault scope the services process reads. Order matters only for the log lines:
+ * the provider artifact is exported first, then the Comfy spawner registry.
+ */
+export const SERVICE_VAULT_TARGETS: readonly VaultTarget[] = Object.freeze([
+    PROVIDER_TARGET,
+    { consumer: COMFY_VAULT_CONSUMER, regenerationCommand: COMFY_REGENERATION_COMMAND }
+]);
+/**
  * `DEFAULT_ROOT_ANCESTOR_STEPS`, same as `discover-services.ts:61`: this package sits
  * at `<repo>/packages/<scope>/<name>`.
  *
@@ -104,9 +141,9 @@ export type VaultPaths = {
 };
 
 /** Path assembly only — no fs access, so the test can assert it for any root. */
-export const resolveVaultPaths = (repoRoot: string): VaultPaths => ({
+export const resolveVaultPaths = (repoRoot: string, consumer: string = VAULT_CONSUMER): VaultPaths => ({
     vaultPackageDir: join(repoRoot, 'config', 'vault'),
-    artifact: join(repoRoot, 'config', 'vault', 'generated', `${VAULT_CONSUMER}.json`)
+    artifact: join(repoRoot, 'config', 'vault', 'generated', `${consumer}.json`)
 });
 
 // --------------------------------------------------------------------- utils
@@ -272,8 +309,9 @@ export type SyncVerdict =
 /** The suffix every success line carries, so the reader knows what happens next. */
 const READ_NOTE = 'the Rust process loads it once, on first use';
 
-export const decideSync = (input: { artifact: string; child: ChildRun; summary: ExportSummary | undefined }): SyncVerdict => {
+export const decideSync = (input: { artifact: string; child: ChildRun; summary: ExportSummary | undefined; regenerationCommand?: string }): SyncVerdict => {
     const { artifact, child, summary } = input;
+    const regenerationCommand = input.regenerationCommand ?? REGENERATION_COMMAND;
     const bytes = summary?.bytes === undefined ? '' : ` (${summary.bytes} bytes)`;
     const target = summary?.out || artifact;
 
@@ -300,7 +338,7 @@ export const decideSync = (input: { artifact: string; child: ChildRun; summary: 
     return {
         kind: 'failed',
         exitCode: 1,
-        line: `${LOG} ✗ ${reason} — refusing to start cargo on a possibly stale artifact; regenerate with \`${REGENERATION_COMMAND}\``,
+        line: `${LOG} ✗ ${reason} — refusing to start cargo on a possibly stale artifact; regenerate with \`${regenerationCommand}\``,
         relay: child.stderr.split(/\r?\n/).filter((line) => line.trim() !== '')
     };
 };
@@ -320,10 +358,10 @@ export const skipLine = (repoRoot: string, vaultPackageDir: string): string =>
  *  the resolved CLI path (rather than the bare `vite-node` name) also sidesteps the
  *  PATH problem entirely: yarn only puts `node_modules/.bin` on PATH inside a
  *  lifecycle, and this step is spawned from inside one. */
-export const buildInvocation = (repoRoot: string): { command: string; args: string[]; cwd: string } => ({
+export const buildInvocation = (repoRoot: string, consumer: string = VAULT_CONSUMER): { command: string; args: string[]; cwd: string } => ({
     // args[0] is vite-node's CLI, args[1] the exporter, then its required scope.
     command: process.execPath,
-    args: [findViteNodeCli(join(repoRoot, 'config', 'vault')), vaultExportScript(repoRoot), '--consumer', VAULT_CONSUMER],
+    args: [findViteNodeCli(join(repoRoot, 'config', 'vault')), vaultExportScript(repoRoot), '--consumer', consumer],
     // Same cwd `yarn workspace @config/vault export` produces. It is cosmetic here —
     // the exporter resolves every path from its own module, never from cwd
     // (export-vault.ts:87-144) — but agreeing with the documented verb keeps the child
@@ -332,18 +370,23 @@ export const buildInvocation = (repoRoot: string): { command: string; args: stri
 });
 
 /**
- * The whole pre-step, as a function of (repo root, deps). Returns the exit code;
- * `process.exit` is never called, so importing this file from a test runs nothing.
+ * The whole pre-step, as a function of (repo root, targets, deps). Returns the exit
+ * code; `process.exit` is never called, so importing this file from a test runs nothing.
+ *
+ * The vault manifest/exporter probes are shared by every target, so a standalone
+ * checkout takes the soft skip before anything is spawned. Targets are exported in
+ * declaration order and the first failure stops the chain: cargo must never boot on any
+ * possibly stale artifact.
  */
-export const syncProviderVault = (repoRoot: string, deps: SyncDeps = createDefaultDeps()): number => {
-    const paths = resolveVaultPaths(repoRoot);
+export const syncVaults = (repoRoot: string, targets: readonly VaultTarget[], deps: SyncDeps = createDefaultDeps()): number => {
+    const vaultPackageDir = join(repoRoot, 'config', 'vault');
 
     // Soft no-op: the vault package manifest is the probe for "this checkout has the
     // JS vault toolchain". `packages/typecrate/{services,provider}` are also published
     // as standalone repos whose checkouts have no `config/` directory at all
     // (.github/workflows/ci.yml:16-27,87-89) — there, cargo must be untouched.
-    if (!deps.isFile(join(paths.vaultPackageDir, 'package.json'))) {
-        deps.log(skipLine(repoRoot, paths.vaultPackageDir));
+    if (!deps.isFile(join(vaultPackageDir, 'package.json'))) {
+        deps.log(skipLine(repoRoot, vaultPackageDir));
         return 0;
     }
 
@@ -352,29 +395,39 @@ export const syncProviderVault = (repoRoot: string, deps: SyncDeps = createDefau
     // reported — booting on it is the bug.
     const script = vaultExportScript(repoRoot);
     if (!deps.isFile(script)) {
-        deps.error(`${LOG} ✗ ${script} is missing although ${join(paths.vaultPackageDir, 'package.json')} is present — refusing to start cargo on a possibly stale artifact; regenerate with \`${REGENERATION_COMMAND}\``);
+        const commands = targets.map((target) => `\`${target.regenerationCommand}\``).join(' or ');
+        deps.error(`${LOG} ✗ ${script} is missing although ${join(vaultPackageDir, 'package.json')} is present — refusing to start cargo on a possibly stale artifact; regenerate with ${commands}`);
         return 1;
     }
 
-    const invocation = buildInvocation(repoRoot);
-    const child = deps.run(invocation.command, invocation.args, buildRunOptions(invocation.cwd));
-    const verdict = decideSync({ artifact: paths.artifact, child, summary: parseSummary(child.stdout) });
+    for (const target of targets) {
+        const paths = resolveVaultPaths(repoRoot, target.consumer);
+        const invocation = buildInvocation(repoRoot, target.consumer);
+        const child = deps.run(invocation.command, invocation.args, buildRunOptions(invocation.cwd));
+        const verdict = decideSync({ artifact: paths.artifact, child, summary: parseSummary(child.stdout), regenerationCommand: target.regenerationCommand });
 
-    // SUCCESS prints exactly one line: the child's stderr (including the exporter's own
-    // `[config-vault:export] wrote …` diagnostic) is NOT relayed here. `spawnSync` runs
-    // with its default `stdio: 'pipe'` — nothing is inherited — so those lines exist only
-    // inside `child.stderr`, and this branch simply does not print them: relaying them
-    // would repeat the exporter's write report on every single start. On a FAILURE the
-    // child's stderr IS relayed, because it holds the reason and the summary line alone
-    // would not say what to fix.
-    if (verdict.kind === 'failed') {
-        for (const line of verdict.relay) deps.error(line);
-        deps.error(verdict.line);
-    } else {
+        // SUCCESS prints exactly one line per artifact: the child's stderr (including the
+        // exporter's own `[config-vault:export] wrote …` diagnostic) is NOT relayed here.
+        // `spawnSync` runs with its default `stdio: 'pipe'` — nothing is inherited — so
+        // those lines exist only inside `child.stderr`, and this branch simply does not
+        // print them: relaying them would repeat the exporter's write report on every
+        // single start. On a FAILURE the child's stderr IS relayed, because it holds the
+        // reason and the summary line alone would not say what to fix.
+        if (verdict.kind === 'failed') {
+            for (const line of verdict.relay) deps.error(line);
+            deps.error(verdict.line);
+            return 1;
+        }
         deps.log(verdict.line);
     }
-    return verdict.exitCode;
+    return 0;
 };
+
+/** The provider-only step (the historical single-artifact contract, kept for callers). */
+export const syncProviderVault = (repoRoot: string, deps: SyncDeps = createDefaultDeps()): number => syncVaults(repoRoot, [PROVIDER_TARGET], deps);
+
+/** Every artifact the services host reads: the provider vault and the Comfy spawner registry. */
+export const syncServiceVaults = (repoRoot: string, deps: SyncDeps = createDefaultDeps()): number => syncVaults(repoRoot, SERVICE_VAULT_TARGETS, deps);
 
 /**
  * The repository root this step syncs: the package dir + 3 ancestors, resolved from
@@ -463,7 +516,7 @@ const MODULE_FILE_PATH = (() => {
 })();
 
 /** Parses nothing, validates nothing: this step has no flags (see the header). */
-export const main = (deps: SyncDeps = createDefaultDeps()): number => syncProviderVault(resolveRepoRoot(), deps);
+export const main = (deps: SyncDeps = createDefaultDeps()): number => syncServiceVaults(resolveRepoRoot(), deps);
 
 // The stack must be captured during module evaluation; inside main() the evidence for
 // rule 3 is already gone.
