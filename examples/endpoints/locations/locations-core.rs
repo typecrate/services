@@ -40,8 +40,10 @@
 //!   process-local, so two servers sharing one `database_root` can still lose a write.
 //! * A store file that exists but does not parse answers 500 and is left exactly as it is:
 //!   nothing here overwrites or "heals" data it did not understand.
-//! * The request body cap (an oversized POST/PUT/PATCH body is 413) belongs to the server's
-//!   `DefaultBodyLimit` layer (`src/server/mod.rs:44-53`), not to this file.
+//! * Request-body admission is unlimited at the transport: the server mounts
+//!   `DefaultBodyLimit::disable()` (`src/server/mod.rs` "Body admission policy"), so this
+//!   file's `Json` extractor decides only whether a body is valid JSON of the DTO shape,
+//!   never how large it may be.
 //!
 //! # Why the DTOs and `Failure` are `pub` while the module itself is private
 //!

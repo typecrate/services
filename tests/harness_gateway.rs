@@ -18,13 +18,18 @@
 //!   * the `harness.v1` WebSocket upgrade completes THROUGH the new gateway layer (`from_fn`
 //!     middleware plus a `DefaultBodyLimit`), the `welcome` frame arrives, and a `subscribe` on a
 //!     session created over REST is answered with `subscription_state` quoting the SAME epoch the
-//!     REST responses quote;
+//!     REST responses quote. Any browser Origin is admitted: the stream's retired origin gate is not
+//!     replaced by the CORS layer, which decorates rather than refuses;
 //!   * the gateway's own additions behave: a CORS preflight is answered with a header-only `204`
-//!     before routing (the `@underload/service` policy, including
-//!     `Access-Control-Allow-Private-Network: true`), while a bare `OPTIONS` is still routed, and
-//!     the 1 MiB `DefaultBodyLimit` governs the extractor endpoints WITHOUT clipping the harness's
-//!     own 1 MiB / 16 MiB body caps (axum applies that layer to extractors, not to a handler that
-//!     reads `Request` itself - `axum-core-0.5.6/src/extract/default_body_limit.rs`).
+//!     before routing (the `@underload/service` policy extended with
+//!     `Access-Control-Expose-Headers: *`, the validated `Access-Control-Request-Method`/`Headers`
+//!     echo that keeps `authorization` explicit, and `Access-Control-Allow-Private-Network: true`,
+//!     never credentials), while a bare `OPTIONS` is still routed;
+//!   * body admission is UNLIMITED on this listener: `DefaultBodyLimit::disable()` means a
+//!     multi-megabyte extractor body and a >16 MiB submit both reach their handlers, and the
+//!     harness's own 1 MiB / 16 MiB refusal caps were retired with the same wave, so neither path
+//!     answers a transport 413. Domain refusals (invalid payload, unknown session, unknown harness)
+//!     are still the answers, and the body test below pins them exactly.
 //!
 //! One fixture per test, under the repository-root `Temp/typecrate-harness/gateway/<pid>-<test>/`
 //! (AGENTS.md: scratch lives in `Temp/`, never the OS temp), removed in `Drop`. The root is unique
@@ -42,11 +47,15 @@ use std::time::Duration;
 use futures_util::SinkExt;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
+use reqwest::header::ACCESS_CONTROL_ALLOW_CREDENTIALS;
 use reqwest::header::ACCESS_CONTROL_ALLOW_HEADERS;
 use reqwest::header::ACCESS_CONTROL_ALLOW_METHODS;
 use reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN;
+use reqwest::header::ACCESS_CONTROL_EXPOSE_HEADERS;
+use reqwest::header::ACCESS_CONTROL_REQUEST_HEADERS;
 use reqwest::header::HeaderMap;
 use reqwest::header::HeaderName;
+use reqwest::header::ORIGIN;
 use serde_json::Value as JsonValue;
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -55,7 +64,6 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use typecrate_services::server::MAX_REQUEST_BODY_BYTES;
 use typecrate_services::server::{AppState, app, normalize_lexically};
 
 /// How long a frame or a shutdown may take before this test calls it hung. Everything here is
@@ -87,13 +95,15 @@ const PRIVATE_NETWORK_ALLOW_HEADER: HeaderName =
 /// `contract::SERVICE_NAME` - the published service name, which is deliberately NOT the crate name.
 const SERVICE_NAME: &str = "noobscript-harness";
 
-/// `contract::MAX_BODY_BYTES`: the cap every harness route carries except the submit route. Below
-/// `MAX_REQUEST_BODY_BYTES` on purpose, which is what makes the two 413s distinguishable.
-const HARNESS_BODY_CAP: usize = 1_000_000;
+/// The gateway's RETIRED `DefaultBodyLimit::max` figure: axum's former 1 MiB extractor cap. The
+/// size is kept only as the threshold a body must EXCEED to prove the layer is now `disable()`.
+const RETIRED_GATEWAY_BODY_CAP: usize = 1024 * 1024;
 
-/// `contract::MAX_SUBMIT_BODY_BYTES`, the cap of `POST /v1/harness/sessions/{id}/tasks` and the
-/// reason the gateway's 1 MiB layer must not apply to a handler that reads `Request` itself.
-const HARNESS_SUBMIT_CAP: usize = 16 * 1024 * 1024;
+/// `contract::MAX_SUBMIT_BODY_BYTES` before the unrestricted-admission wave: the 16 MiB cap
+/// `POST /v1/harness/sessions/{id}/tasks` used to answer 413 with. A body larger than this proves
+/// the cap is retired - the request now reaches the domain (which may still refuse it on its own
+/// terms, e.g. an unknown session).
+const RETIRED_SUBMIT_BODY_CAP: usize = 16 * 1024 * 1024;
 
 /// The stream mount's own 405 sentence (`src/stream/mod.rs`, `gate::METHOD`). The REST dispatcher
 /// would answer the same request with `Use GET for /v1/harness/stream.`, so this literal is what
@@ -254,12 +264,11 @@ fn client() -> reqwest::Client {
 /// One HTTP answer, fully read: status, the exact header map, the raw body text, and that text
 /// parsed as JSON when it IS JSON.
 ///
-/// The parse is deliberately lenient (`Null` for anything that is not JSON), because two of the
-/// answers under test are not JSON by design: the gateway's `204` preflight has no body at all, and
-/// axum's own body-limit rejection is a `text/plain` sentence. Those two are pinned by their exact
-/// BYTES below, and every harness response is additionally pinned through `body`, so a body that
-/// stopped being the contract's JSON still fails an assertion - it is just a clearer failure when the
-/// raw text is what changed.
+/// The parse is deliberately lenient (`Null` for anything that is not JSON), because one answer
+/// under test is not JSON by design: the gateway's `204` preflight has no body at all (pinned by
+/// the exact empty `text`). Every harness response is additionally pinned through `body`, so a body
+/// that stopped being the contract's JSON still fails an assertion - it is just a clearer failure
+/// when the raw text is what changed.
 struct Reply {
     status: StatusCode,
     headers: HeaderMap,
@@ -363,7 +372,10 @@ struct Stream {
 
 impl Stream {
     /// Completes the `harness.v1` handshake against the gateway router.
-    async fn connect(server: &TestServer, subprotocol: Option<&str>) -> Self {
+    ///
+    /// `origin` is sent verbatim when `Some`: the retired browser-origin gate is what this argument
+    /// exists to disprove, so an arbitrary (or `null`) origin must still produce a 101.
+    async fn connect(server: &TestServer, subprotocol: Option<&str>, origin: Option<&str>) -> Self {
         let mut request = server
             .ws_url("/v1/harness/stream")
             .into_client_request()
@@ -380,6 +392,20 @@ impl Stream {
             }
             None => {
                 request.headers_mut().remove(SUBPROTOCOL_HEADER);
+            }
+        }
+
+        match origin {
+            Some(origin) => {
+                request.headers_mut().insert(
+                    reqwest::header::ORIGIN,
+                    origin
+                        .parse()
+                        .unwrap_or_else(|err| panic!("an ASCII origin: {err}")),
+                );
+            }
+            None => {
+                request.headers_mut().remove(reqwest::header::ORIGIN);
             }
         }
 
@@ -434,13 +460,19 @@ impl Stream {
     }
 }
 
-/// The four gateway headers, asserted as exact values on ANY response, because the layer is the
-/// transport's promise and no route is allowed to answer without it.
-fn assert_gateway_headers(headers: &HeaderMap) {
+/// The transport's wildcard CORS set, asserted as exact values on any NON-preflight response,
+/// because the layer is the transport's promise and no route is allowed to answer without it.
+///
+/// Five headers, all exact: `Allow-Origin`/`Allow-Methods`/`Allow-Headers`/`Expose-Headers` are the
+/// wildcard, and PNA is `true`. `Allow-Credentials` must be ABSENT: a `*` origin and credentialed
+/// requests cannot be combined by Fetch, and this host has no authentication to protect. `Origin`
+/// is never read, so every value (including a sandboxed document's `null`) gets this same set.
+fn assert_wildcard_cors(headers: &HeaderMap) {
     for name in [
         ACCESS_CONTROL_ALLOW_ORIGIN,
         ACCESS_CONTROL_ALLOW_METHODS,
         ACCESS_CONTROL_ALLOW_HEADERS,
+        ACCESS_CONTROL_EXPOSE_HEADERS,
     ] {
         assert_eq!(
             headers.get(&name).and_then(|value| value.to_str().ok()),
@@ -454,6 +486,13 @@ fn assert_gateway_headers(headers: &HeaderMap) {
             .and_then(|value| value.to_str().ok()),
         Some("true"),
         "a response without the private-network allowance breaks every LAN client"
+    );
+    assert_eq!(
+        headers
+            .get(ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            .and_then(|value| value.to_str().ok()),
+        None,
+        "credentials must never be advertised next to a wildcard origin"
     );
 }
 
@@ -514,7 +553,7 @@ async fn the_service_document_answers_on_the_gateway_router() {
         json!(true),
         "the stream capability is what the 101 below depends on"
     );
-    assert_gateway_headers(&reply.headers);
+    assert_wildcard_cors(&reply.headers);
 
     // The root is a BOUNDARY, not a document root: a pure read creates nothing below it (the same
     // policy `src/server/mod.rs` states for `AppState::database_root`, which the harness honours -
@@ -668,7 +707,10 @@ async fn the_harness_v1_upgrade_completes_through_the_gateway_layer() {
     let (_, epoch) = boot(&server).await;
     let session_id = create_session(&server).await;
 
-    let mut stream = Stream::connect(&server, Some("harness.v1")).await;
+    // An arbitrary browser Origin on the upgrade: the retired origin gate used to refuse this, and
+    // the wildcard CORS layer is decoration, not a replacement gate - the 101 below is the proof.
+    let mut stream =
+        Stream::connect(&server, Some("harness.v1"), Some("http://example.invalid")).await;
 
     // The 101 survives the `from_fn` layer: the middleware only touches response headers, and the
     // handover travels in the REQUEST's extensions.
@@ -690,16 +732,40 @@ async fn the_harness_v1_upgrade_completes_through_the_gateway_layer() {
         Some(epoch.clone()),
         "the 101 quotes the SAME epoch as the REST responses on this root"
     );
-    assert_gateway_headers(&stream.headers);
+    assert_wildcard_cors(&stream.headers);
 
     // First frame is always `welcome`, and it names the protocol and the epoch.
     let welcome = stream.expect_frame("welcome").await;
     assert_eq!(welcome["type"], json!("welcome"));
     assert_eq!(welcome["protocol"], json!("harness.v1"));
     assert_eq!(welcome["epoch"], json!(epoch));
-    assert!(
-        welcome["limits"].is_object(),
-        "the limits block is contract data"
+    // The whole limits block, exactly: the three admission values the unrestricted-admission wave
+    // retired publish `UNBOUNDED_LIMIT` (9_007_199_254_740_991, contract.rs:70) rather than a
+    // number the server no longer enforces, while every liveness/replay/backpressure number keeps
+    // the value it really enforces (contract::ws_stream_limits).
+    assert_eq!(
+        welcome["limits"],
+        json!({
+            "subscriptions_per_connection": 9_007_199_254_740_991_u64,
+            "ops_per_update_frame": 32,
+            "delta_chars_per_append_op": 2_000,
+            "events_per_update_frame": 16,
+            "ids_per_invalidation_frame": 64,
+            "max_client_frame_bytes": 9_007_199_254_740_991_u64,
+            "max_server_frame_bytes": 65_536,
+            "client_messages_per_second": 9_007_199_254_740_991_u64,
+            "heartbeat_interval_ms": 15_000,
+            "heartbeat_timeout_intervals": 3,
+            "heartbeat_timeout_close_code": 4_408,
+            "replay_frames": 512,
+            "replay_seconds": 60,
+            "send_queue_frames": 256,
+            "send_queue_bytes": 1_048_576,
+            "sustained_stall_ms": 10_000,
+            "ack_timeout_ms": 5_000,
+            "revision_records_per_state": 21,
+        }),
+        "no subscription/frame/message-rate cap is advertised any more: {welcome}"
     );
 
     // A session scope, subscribed through the gateway, reconciles against the same epoch.
@@ -735,6 +801,44 @@ async fn the_harness_v1_upgrade_completes_through_the_gateway_layer() {
     server.shutdown().await;
 }
 
+/// The stream mount's retired browser-origin gate, proven from the client side: a sandboxed
+/// document's opaque `null` origin and an arbitrary web origin both complete the `harness.v1`
+/// handshake. A 403 - or any non-101 - here would mean an origin gate came back; the wildcard CORS
+/// layer is decoration and never refuses a request on its own (`src/stream/mod.rs` "THE ORIGIN GATE
+/// IS GONE").
+#[tokio::test]
+async fn the_stream_admits_a_null_and_an_arbitrary_browser_origin() {
+    let root = HarnessRoot::new("stream-origins");
+    let server = TestServer::start(root.state()).await;
+
+    for origin in ["null", "http://example.invalid"] {
+        let mut stream = Stream::connect(&server, Some("harness.v1"), Some(origin)).await;
+
+        assert_eq!(
+            stream.status,
+            StatusCode::SWITCHING_PROTOCOLS,
+            "origin `{origin}` must be admitted, never refused by CORS or a gate"
+        );
+        assert_eq!(
+            stream
+                .headers
+                .get(SUBPROTOCOL_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some("harness.v1"),
+            "a non-refused handshake is still a `harness.v1` handshake"
+        );
+        assert_wildcard_cors(&stream.headers);
+
+        // The connection is a real `harness.v1` socket, not just a status line: the first frame is
+        // the protocol's `welcome`.
+        let welcome = stream.expect_frame("welcome").await;
+        assert_eq!(welcome["type"], json!("welcome"));
+        assert_eq!(welcome["protocol"], json!("harness.v1"));
+    }
+
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_plain_get_on_the_stream_mount_is_the_contracts_400() {
     let root = HarnessRoot::new("stream-plain-get");
@@ -744,7 +848,7 @@ async fn a_plain_get_on_the_stream_mount_is_the_contracts_400() {
 
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text);
     assert_eq!(reply.message(), STREAM_UPGRADE_SENTENCE);
-    assert_gateway_headers(&reply.headers);
+    assert_wildcard_cors(&reply.headers);
 
     server.shutdown().await;
 }
@@ -873,17 +977,29 @@ async fn the_listing_reports_the_three_harness_rows_first_and_as_any() {
     server.shutdown().await;
 }
 
+/// The transport's preflight, exactly: a header-only `204` answered BEFORE routing, with the
+/// wildcard half (`Allow-Origin`/`Expose-Headers` = `*`, PNA `true`, never credentials) and the
+/// ECHO half (`Allow-Methods` = the validated requested verb, `Allow-Headers` = the validated
+/// requested names in order with `authorization` appended, `Vary` naming both request headers).
+///
+/// The `Origin` value is never read: a sandboxed document's opaque `null` gets the same answer as
+/// any host, and a routed request with an arbitrary origin is answered normally - CORS decorates a
+/// response, it does not gate a request.
 #[tokio::test]
 async fn a_cors_preflight_is_answered_before_routing_and_a_bare_options_is_still_routed() {
     let root = HarnessRoot::new("preflight");
     let server = TestServer::start(root.state()).await;
     let http = client();
 
-    // A real Chrome PNA preflight: OPTIONS + the verb it wants + the private-network ask.
+    // A real Chrome PNA preflight for a bearer POST, from a sandboxed document (`Origin: null`).
     let preflight = Reply::send(
         http.request(reqwest::Method::OPTIONS, server.url("/v1/harness"))
-            .header(ACCESS_CONTROL_ALLOW_ORIGIN, "http://example.invalid")
+            .header(ORIGIN, "null")
             .header(REQUEST_METHOD_HEADER, "POST")
+            .header(
+                ACCESS_CONTROL_REQUEST_HEADERS,
+                "authorization, content-type, x-probe, x-probe",
+            )
             .header(REQUEST_PRIVATE_NETWORK_HEADER, "true"),
     )
     .await;
@@ -900,9 +1016,42 @@ async fn a_cors_preflight_is_answered_before_routing_and_a_bare_options_is_still
         None,
         "a body-less answer must not claim a media type"
     );
-    assert_gateway_headers(&preflight.headers);
 
-    // The same on a path the harness answers through the catch-all, and on a builtin path.
+    // The wildcard half, exact: every response header is readable (`Expose: *`), PNA is allowed,
+    // and credentials are NEVER advertised next to a `*` origin.
+    assert_eq!(
+        preflight.header(&ACCESS_CONTROL_ALLOW_ORIGIN).as_deref(),
+        Some("*")
+    );
+    assert_eq!(
+        preflight.header(&ACCESS_CONTROL_EXPOSE_HEADERS).as_deref(),
+        Some("*")
+    );
+    assert_eq!(
+        preflight.header(&PRIVATE_NETWORK_ALLOW_HEADER).as_deref(),
+        Some("true")
+    );
+    assert_eq!(preflight.header(&ACCESS_CONTROL_ALLOW_CREDENTIALS), None);
+
+    // The echo half, exact: the validated method, the requested names de-duplicated in request
+    // order, and `authorization` explicit (Fetch's `*` wildcard never authorises it).
+    assert_eq!(
+        preflight.header(&ACCESS_CONTROL_ALLOW_METHODS).as_deref(),
+        Some("POST")
+    );
+    assert_eq!(
+        preflight.header(&ACCESS_CONTROL_ALLOW_HEADERS).as_deref(),
+        Some("authorization, content-type, x-probe")
+    );
+    assert_eq!(
+        preflight.header(&reqwest::header::VARY).as_deref(),
+        Some("Access-Control-Request-Method, Access-Control-Request-Headers"),
+        "the per-request 204 is cache-safe only with both request headers in Vary"
+    );
+
+    // The same short-circuit before routing on a path the harness answers through the catch-all and
+    // on a builtin path; no requested header list, so `Allow-Headers` keeps the wildcard while the
+    // method is still echoed.
     for path in ["/v1/harness/health", "/v1/services/health"] {
         let nested = Reply::send(
             http.request(reqwest::Method::OPTIONS, server.url(path))
@@ -915,105 +1064,162 @@ async fn a_cors_preflight_is_answered_before_routing_and_a_bare_options_is_still
             "{path} answers its preflight before routing: {}",
             nested.text
         );
-        assert_gateway_headers(&nested.headers);
+        assert_eq!(
+            nested.header(&ACCESS_CONTROL_ALLOW_ORIGIN).as_deref(),
+            Some("*")
+        );
+        assert_eq!(
+            nested.header(&ACCESS_CONTROL_EXPOSE_HEADERS).as_deref(),
+            Some("*")
+        );
+        assert_eq!(
+            nested.header(&PRIVATE_NETWORK_ALLOW_HEADER).as_deref(),
+            Some("true")
+        );
+        assert_eq!(nested.header(&ACCESS_CONTROL_ALLOW_CREDENTIALS), None);
+        assert_eq!(
+            nested.header(&ACCESS_CONTROL_ALLOW_METHODS).as_deref(),
+            Some("GET")
+        );
+        assert_eq!(
+            nested.header(&ACCESS_CONTROL_ALLOW_HEADERS).as_deref(),
+            Some("*"),
+            "a preflight that asks for no headers keeps the wildcard"
+        );
     }
+
+    // A routed request from an arbitrary origin is answered, never 403: the CORS layer is not a
+    // gate, and the same five wildcard headers decorate the success.
+    let routed = Reply::send(
+        http.get(server.url("/v1/harness/health"))
+            .header(ORIGIN, "http://example.invalid"),
+    )
+    .await;
+    assert_eq!(routed.status, StatusCode::OK, "{}", routed.text);
+    assert_wildcard_cors(&routed.headers);
 
     // A plain `OPTIONS` with no declared method is NOT a preflight: it is routed, and here the
     // harness dispatcher owns the answer (`src/server/mod.rs` documents why hono's condition is
     // the one this port keeps).
-    let bare =
-        Reply::send(client().request(reqwest::Method::OPTIONS, server.url("/v1/harness"))).await;
+    let bare = Reply::send(
+        client()
+            .request(reqwest::Method::OPTIONS, server.url("/v1/harness"))
+            .header(ORIGIN, "null"),
+    )
+    .await;
     assert_eq!(bare.status, StatusCode::METHOD_NOT_ALLOWED, "{}", bare.text);
     assert_eq!(bare.message(), "Use GET for /v1/harness.");
-    assert_gateway_headers(&bare.headers);
+    assert_wildcard_cors(&bare.headers);
 
     server.shutdown().await;
 }
 
-/// The body-limit contract, in three parts.
+/// The body-admission contract after the unrestricted-admission wave: NO transport cap and NO
+/// harness cap, in either direction.
 ///
-/// `MAX_REQUEST_BODY_BYTES` is a [`DefaultBodyLimit`], and that layer governs only extractors that
-/// ask for it - a handler that takes `Request` and streams the body is bounded by ITS OWN caps
-/// (axum-core's own docs say so). The harness route therefore keeps the contract's 1 MiB / 16 MiB
-/// limits through the gateway instead of silently inheriting 1 MiB, and the two 413s below are
-/// told apart by their bodies: the harness sentence is a JSON envelope, axum's rejection is not.
+/// `app_for` mounts `DefaultBodyLimit::disable()`, which also turns off axum's own 2 MiB default,
+/// so the `Json` extractors on the builtin route accept a multi-megabyte document. The harness reads
+/// `Request` and streams the body itself; its retired 1 MiB / 16 MiB caps now answer DOMAIN results.
+/// What the harness still refuses it refuses on domain terms, and those exact sentences are pinned
+/// here so "no 413" cannot be mistaken for "no validation".
 #[tokio::test]
-async fn the_gateway_body_cap_governs_extractors_not_the_harness_route() {
+async fn the_gateway_admits_any_body_size_and_the_harness_keeps_its_domain_refusals() {
     let root = HarnessRoot::new("body-limits");
     let server = TestServer::start(root.state()).await;
     let http = client();
 
-    // Above the gateway's 1 MiB layer, far below the submit route's 16 MiB cap.
-    let filler = "x".repeat(1_500_000);
-    assert!(filler.len() > MAX_REQUEST_BODY_BYTES);
-    assert!(filler.len() < HARNESS_SUBMIT_CAP);
+    // 1. A > 1 MiB and a > 16 MiB submission both reach the dispatcher: an unknown session is the
+    //    DOMAIN 404 (the lookup runs before the body is parsed), never a retired framework 413.
+    //    Both bodies are inside the adapter's 32 MiB early-refusal drain grace, so the answer is
+    //    flushed rather than a reset connection.
+    let over_one_mib = "x".repeat(RETIRED_GATEWAY_BODY_CAP + 500_000);
+    let over_submit_cap = "y".repeat(RETIRED_SUBMIT_BODY_CAP + 1);
 
-    // 1. The harness accepts it: an unknown session is a DOMAIN 404, refused before the body is
-    //    parsed, and never a framework 413.
-    let submit = Reply::send(
-        http.post(server.url("/v1/harness/sessions/does-not-exist/tasks"))
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(format!(r#"{{"input":"{filler}"}}"#)),
-    )
-    .await;
-    assert_eq!(
-        submit.status,
-        StatusCode::NOT_FOUND,
-        "a > 1 MiB submit is not clipped by the gateway layer: {}",
-        submit.text
-    );
-    assert_eq!(submit.message(), "Unknown session \"does-not-exist\".");
-    assert_gateway_headers(&submit.headers);
+    for (label, filler) in [
+        ("> 1 MiB", over_one_mib.as_str()),
+        ("> 16 MiB", over_submit_cap.as_str()),
+    ] {
+        let submit = Reply::send(
+            http.post(server.url("/v1/harness/sessions/does-not-exist/tasks"))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(format!(r#"{{"input":"{filler}"}}"#)),
+        )
+        .await;
+        assert_eq!(
+            submit.status,
+            StatusCode::NOT_FOUND,
+            "a {label} submit is admitted and refused by the DOMAIN lookup, not the transport: {}",
+            submit.text
+        );
+        assert_eq!(submit.message(), "Unknown session \"does-not-exist\".");
+        assert_wildcard_cors(&submit.headers);
+    }
 
-    // 2. The harness cap still fires, and it fires with the contract's own sentence (this body is
-    //    UNDER the gateway's 1 MiB layer, so only the harness could have refused it).
-    let over_harness_cap = "y".repeat(HARNESS_BODY_CAP + 500);
-    let create = Reply::send(
-        http.post(server.url("/v1/harness/sessions"))
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(format!(r#"{{"harness":"{over_harness_cap}"}}"#)),
-    )
-    .await;
-    assert_eq!(
-        create.status,
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "the harness's 1 000 000 byte cap is the one in force: {}",
-        create.text
-    );
-    assert_eq!(
-        create.message(),
-        format!("A request body cannot exceed {HARNESS_BODY_CAP} bytes.")
-    );
-
-    // 3. The preserved layer still owns the extractor endpoints: the same-size body on
-    //    `POST /v1/services/echo` is axum's own rejection, whose exact text is NOT the harness
-    //    envelope - different status code coincidence, different mechanism, and the bytes say so.
+    // 2. The extractor path accepts too: a > 1 MiB value round-trips through the builtin
+    //    `POST /v1/services/echo` unchanged. Before `disable()`, exactly this body was axum's 413.
+    let echo_value = "z".repeat(RETIRED_GATEWAY_BODY_CAP + 500_000);
     let echo = Reply::send(
         client()
             .post(server.url("/v1/services/echo"))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(format!(r#"{{"value":"{filler}"}}"#)),
+            .body(format!(r#"{{"value":"{echo_value}"}}"#)),
     )
     .await;
     assert_eq!(
         echo.status,
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "the 1 MiB `DefaultBodyLimit` still refuses an oversized JSON body: {}",
-        echo.text
-    );
-    // axum-core-0.5.6 `src/extract/rejection.rs` (`LengthLimitError` -> 413, "Failed to buffer the
-    // request body"), as `tests/server_http.rs` also pins for this route.
-    assert_eq!(
-        echo.text, "Failed to buffer the request body: length limit exceeded",
-        "the framework refusal, not the harness dispatcher's: {}",
-        echo.text
+        StatusCode::OK,
+        "the extractor admits a > 1 MiB body instead of answering 413: {}",
+        echo.status
     );
     assert_eq!(
-        echo.body,
-        JsonValue::Null,
-        "axum's body-limit rejection is a plain-text sentence, so it must not parse as JSON: {}",
-        echo.text
+        echo.body["value"].as_str().map(str::len),
+        Some(echo_value.len()),
+        "the whole value round-trips: no bytes were clipped"
     );
+    assert_wildcard_cors(&echo.headers);
+
+    // 3. Domain refusals are still refusals, with the exact sentences: a body that arrives is
+    //    validated even though its SIZE never is. `harness` must be a non-empty string...
+    let bad_harness = Reply::send(
+        http.post(server.url("/v1/harness/sessions"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(r#"{"harness":7}"#),
+    )
+    .await;
+    assert_eq!(
+        bad_harness.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bad_harness.text
+    );
+    assert_eq!(bad_harness.message(), "A session requires a harness name.");
+
+    // ...an unknown harness is the store's 404 (a well-formed JSON body, still not a success)...
+    let unknown = Reply::send(
+        http.post(server.url("/v1/harness/sessions"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(r#"{"harness":"nope"}"#),
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.text);
+    assert_eq!(unknown.message(), "Unknown harness \"nope\".");
+
+    // ...and a submit whose `input` is not a string is the submit route's own 400, after the
+    // session lookup. This is the invalid-payload case that keeps "no cap" honest.
+    let id = create_session(&server).await;
+    let bad_input = Reply::send(
+        http.post(server.url(&format!("/v1/harness/sessions/{id}/tasks")))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(r#"{"input":7}"#),
+    )
+    .await;
+    assert_eq!(
+        bad_input.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bad_input.text
+    );
+    assert_eq!(bad_input.message(), "A task must be a string.");
 
     server.shutdown().await;
 }

@@ -100,7 +100,7 @@ npm start -- --tls-cert cert.pem --tls-key key.pem        # every listener HTTPS
 | Writable data root | `--database-root <dir>` | `TYPECRATE_SERVICES_DATABASE_ROOT` | `<repo-parent>/temporary/dump` |
 | TLS certificate chain | `--tls-cert <file.pem>` | `TYPECRATE_SERVICES_TLS_CERT` | — (plain HTTP) |
 | TLS private key | `--tls-key <file.pem>` | `TYPECRATE_SERVICES_TLS_KEY` | — (plain HTTP) |
-| Request body cap | — (constant) | — | `1 MiB` (`server::MAX_REQUEST_BODY_BYTES`) |
+| Request body cap | — (constant) | — | **none** — every listener mounts axum's `DefaultBodyLimit::disable()` (`server::app_for`) |
 | Log verbosity | — (no flag) | `RUST_LOG` | `info` — `off|none|error|warn|info|debug|trace`, optionally `target=level` scoped ([What a running server prints](#what-a-running-server-prints)) |
 
 Precedence per setting: **flag, then environment, then built-in default**. A bare
@@ -125,9 +125,9 @@ Security posture, deliberately:
   firewall rule and no global network setting itself, and it cannot guarantee that
   another device gets through: that is a machine/network property, asserted by the
   banner wording rather than by a test.
-- **trusted networks only** — requests are unauthenticated and there is no
-  Origin/CORS gate, so this server belongs on a trusted LAN, not on the public
-  internet (no reverse proxy or tunnel in front of it yet).
+- **trusted networks only** — requests are unauthenticated and CORS is wide open (every
+  origin, method and header is allowed, with no credentials), so this server belongs on a
+  trusted LAN, not on the public internet (no reverse proxy or tunnel in front of it yet).
 - **plain HTTP by default, optional TLS** — without `--tls-cert`/`--tls-key` the
   listener answers HTTP/1.1 in the clear, so a browser shows its usual "Not secure"
   warning at `http://<LAN ip>:8000/` and an HTTPS-only page cannot call it. Passing
@@ -137,9 +137,13 @@ Security posture, deliberately:
   a private address. TLS is terminated by the listener itself (no proxy required), and
   `X-Forwarded-Proto: https` is stamped in-process so the request log and the Comfy 307
   tier keep the scheme. Neither half of the pair is accepted alone.
-- **one body cap, applied by the server** — an oversized POST is refused with
-  `413 Failed to buffer the request body: length limit exceeded` before any
-  endpoint parses it, so no route can forget to limit itself.
+- **no request-body cap, on any listener** — every router (the default one and each
+  declared port, including the embedded Comfy/provider/harness bridges) mounts axum's
+  `DefaultBodyLimit::disable()`, so the transport never answers `413 Failed to buffer the
+  request body` before an endpoint reads it. A handler still validates its own contract:
+  the JSON extractors reject malformed/invalid documents, and the harness bridge (which
+  reads `Request` itself and applies the harness's own admission policy) is outside this
+  layer by construction.
 - **no filesystem path in any response** — `AppState.database_root` is server-side
   configuration; the sample endpoints answer with their own JSON fields only
   (`service`/`version` for `health`, `value` for `echo`, the pet/location record for the
@@ -163,7 +167,7 @@ probe found and stays a placeholder when the host has no routable address):
 ```text
 typecrate-services-server listening on 0.0.0.0:8000 - every interface
   database root:    <repo-parent>/temporary/dump
-  max request body: 1048576 bytes
+  max request body: unlimited
   routes:           generated at build time (Ctrl+C to stop)
   playground:       http://127.0.0.1:8000/
   endpoint list:    http://127.0.0.1:8000/v1/services/routes
@@ -528,8 +532,9 @@ The JSON body rules are the framework's own, shared with `echo`: a request witho
 `Content-Type: application/json` is a `415` whose body is the axum rejection naming the
 media type, a truncated body is a `400 Failed to parse the request body as JSON: ...`, and a
 body that does not fit the record — a missing `age`, or `"age":"three"` — is a
-`422 Failed to deserialize the JSON body ...`. None of those three ever touches the store,
-and the `1 MiB` cap still answers `413` first (see the security notes above).
+`422 Failed to deserialize the JSON body ...`. None of those three ever touches the store.
+There is no transport-level size refusal: a valid body of any size reaches the extractor
+(`DefaultBodyLimit::disable()`), and the extractor's own schema decides validity.
 
 ```bash
 curl -i http://127.0.0.1:8000/v1/services/health
@@ -725,20 +730,34 @@ carry these three rows too; that script is not part of the Rust gate.
 reproduces the middleware stack of the TS host
 (`packages/underload/service/src/server/start.ts:415-444`):
 
-- every response carries `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: *`,
-  `Access-Control-Allow-Headers: *` and `Access-Control-Allow-Private-Network: true`. Chrome
+- every non-preflight response carries `Access-Control-Allow-Origin: *`,
+  `Access-Control-Allow-Methods: *`, `Access-Control-Allow-Headers: *`,
+  `Access-Control-Expose-Headers: *` and `Access-Control-Allow-Private-Network: true`. Chrome
   requires the last one on any preflight that targets a private/LAN address, and hono's `cors()`
-  does not emit it, which is why the TS host sets it in its own middleware;
+  does not emit it, which is why the TS host sets it in its own middleware. The expose wildcard
+  is what makes every non-credentialed response header browser-readable (a `location`, `allow`
+  or Comfy/provider custom header would otherwise be hidden).
+  `Access-Control-Allow-Credentials` is never sent: a `*` origin and credentials cannot be
+  combined, and this host has no auth to protect;
 - a CORS **preflight** — an `OPTIONS` that carries `Access-Control-Request-Method` — is answered
-  with a header-only `204` before routing, exactly as hono's `cors()` does. A bare `OPTIONS`
-  without that header is still routed, so `OPTIONS /v1/services/pets` keeps the documented `405` +
-  `allow` and `OPTIONS /v1/harness` keeps the harness's own `Use GET for /v1/harness.`;
-- the pre-existing `DefaultBodyLimit::max(1 MiB)` layer is unchanged and still governs the
-  extractor endpoints. It does **not** clip the harness, because that layer applies to extractors
-  that ask for it and not to a handler that reads `Request` itself
-  (`axum-core-0.5.6/src/extract/default_body_limit.rs`): the harness keeps its own `1 000 000` byte
-  cap and its `16 MiB` cap on `POST /v1/harness/sessions/{id}/tasks`. All three behaviours are
-  pinned by `tests/harness_gateway.rs::the_gateway_body_cap_governs_extractors_not_the_harness_route`.
+  with a header-only `204` before routing, exactly as hono's `cors()` does. The answer now
+  validates and echoes the requested method (`Access-Control-Allow-Methods`) and the requested
+  header names (`Access-Control-Allow-Headers`, legal names only, de-duplicated, in request
+  order), with `authorization` always named explicitly because Fetch's wildcard never authorises
+  that header; if no method/header is declared, the transport's `*` stays in place. The
+  `Origin` is never parsed or rejected, so every origin — including the literal `null` — is
+  accepted. A bare `OPTIONS` without `Access-Control-Request-Method` is still routed, so
+  `OPTIONS /v1/services/pets` keeps the documented `405` + `allow` and `OPTIONS /v1/harness`
+  keeps the harness's own `Use GET for /v1/harness.`;
+- there is **no request-body cap** on any listener: `app_for` mounts
+  `DefaultBodyLimit::disable()`, which also turns off axum's own 2 MiB default, so no route can
+  be refused by the transport before it reads the body. The harness bridge is outside that layer
+  by construction (it reads `Request` and applies the harness's own admission policy, also
+  unlimited today), so nothing in a services process refuses a body on size
+  (`axum-core-0.5.6/src/extract/default_body_limit.rs` explains why a `DefaultBodyLimit` never
+  governed the bridge). The transport behaviour is pinned by `tests/server_http.rs`
+  (`post_echo_accepts_a_body_over_one_mib`,
+  `rest_post_accepts_a_body_over_one_mib_on_the_json_extractor`, and the Comfy listener test).
 
 The two TS behaviours that are **not** reproduced are the gateway's `307` worker-redirect tier
 and the per-group **process forking** behind it: the TS host forks one worker process per
@@ -1185,13 +1204,15 @@ This milestone is the framework, not the migration:
   handler of this package's own.
 - **No security middleware yet**: no bearer/API-key auth, no Origin **gate** (the request's
   `Origin` is never validated, and no endpoint is refused because of it), no rate limiting. The
-  transport does publish the TS host's permissive CORS answer on every response —
-  `Access-Control-Allow-{Origin,Methods,Headers}: *` plus
-  `Access-Control-Allow-Private-Network: true` — and it answers a real preflight
-  (`OPTIONS` + `Access-Control-Request-Method`) with a header-only `204`; a bare `OPTIONS` is
+  transport does publish a completely permissive CORS answer on every response —
+  `Access-Control-Allow-{Origin,Methods,Headers}: *`, `Access-Control-Expose-Headers: *` plus
+  `Access-Control-Allow-Private-Network: true` (and never `Allow-Credentials`); a preflight keeps
+  the `*` origin/expose answer but echoes the requested method/header names — and it answers a
+  real preflight (`OPTIONS` + `Access-Control-Request-Method`) with a header-only `204` that
+  echoes the requested method/headers and explicitly names `authorization`; a bare `OPTIONS` is
   still routed and is a plain `405` on a registered path. Because the default bind is `0.0.0.0`,
-  "anything on the LAN can call this server" is the honest
-  description of the current posture: the body cap and the no-filesystem-path rule
+  "anything on the LAN can call this server with any body" is the honest description of the
+  current posture: the unlimited body admission and the no-filesystem-path rule
   are what the code enforces, while *trusted network* is an operating assumption the
   operator keeps — `--addr 127.0.0.1` narrows it to this machine when that
   assumption is not acceptable. Neither is a substitute for a proxy with auth.
@@ -1205,11 +1226,11 @@ This milestone is the framework, not the migration:
   (`TYPECRATE_SERVICES_RESCAN`). This is a bounded trade-off, not full repository-wide
   directory tracking, and it is what keeps consecutive `cargo check`/`build`
   invocations `Fresh` instead of rebuilding on every call.
-- **`1 MiB` request bodies for the sample endpoints, JSON only.** No multipart or streaming
+- **Unlimited request bodies for the sample endpoints, JSON only.** No multipart or streaming
   handlers of this package's own (the axum features enabled here are `json`, `query` and `ws`, the
   last one for the harness mount), no compression layer, and HTTP/1.1 only — axum's default serve
-  stack. The `1 MiB` `DefaultBodyLimit` governs the extractor endpoints; the harness route is not
-  clipped by it and keeps its own `1 000 000` byte cap and its `16 MiB` submit cap (see
+  stack. Every listener mounts `DefaultBodyLimit::disable()`, so the transport never refuses a
+  body on size; the harness route applies the harness's own admission policy (see
   [Gateway headers, preflights and body limits](#gateway-headers-preflights-and-body-limits)).
 
 ## Notes

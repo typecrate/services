@@ -23,11 +23,13 @@
 //!   both stay in this file, because the router factory is the only thing that
 //!   knows which paths are reserved - the listing's *entries* are still generated,
 //!   never hand-maintained.
-//! * [`gateway`] is the transport's own layer, outside every route: the four
-//!   cross-origin headers the TS host publishes on every response
-//!   (`packages/underload/service/src/server/start.ts:415-444`) and the `204` answer
-//!   to a CORS preflight. It is a layer rather than a route because a policy that
-//!   every response must carry cannot be attached to some of them - and because a
+//! * [`gateway`] is the transport's own layer, outside every route: the
+//!   cross-origin header set the TS host publishes on every response
+//!   (`packages/underload/service/src/server/start.ts:415-444`) - extended here with
+//!   `Access-Control-Expose-Headers: *` and a preflight that echoes the requested
+//!   method/headers (including `authorization`) - and the `204` answer to a CORS
+//!   preflight. It is a layer rather than a route because a policy that every
+//!   response must carry cannot be attached to some of them - and because a
 //!   preflight must be answered before the router is consulted, which is what a
 //!   route could not do for a path that is only reachable by a *different* verb.
 //!
@@ -80,27 +82,23 @@ pub use request_log::REQUEST_LOG_PREFIX;
 // request log and the Comfy redirect tier see the client-facing scheme.
 pub mod tls;
 
-/// Upper bound on a request body, applied as an axum layer so an oversized payload
-/// is refused (413) before any endpoint parses it. The contract endpoints exchange
-/// small JSON objects, and a POST body is attacker-controlled, so the cap is a
-/// server-side constant rather than something a route can forget to set.
-///
-/// 1 MiB is comfortably above every documented example body and below anything a
-/// caller would reasonably call a "payload"; raise it here (single place) when a
-/// real endpoint needs more, never per-route.
-///
-/// What this cap does NOT cover (T6): it is a [`DefaultBodyLimit`], and that layer
-/// only governs extractors that ask for it - `Json`/`Bytes`/`String`/`Form`
-/// (`axum-core-0.5.6/src/extract/default_body_limit.rs`, "if an extractor consumes
-/// the body directly with `Body::poll_frame`, or similar, the default limit is _not_
-/// applied"). The `/v1/harness` bridge takes `Request` and streams the body itself,
-/// so it is bounded by the harness's OWN per-route caps (1 MiB, and 16 MiB for
-/// `POST /v1/harness/sessions/{id}/tasks`, `src/api/mod.rs::body_limit_for`), exactly
-/// as it is on the standalone listener. Widening this constant would therefore change
-/// nothing for the harness while silently loosening every JSON endpoint, which is why
-/// the layer stays at 1 MiB and `tests/harness_gateway.rs` pins a > 1 MiB body on the
-/// harness route answering as a DOMAIN response (404), never as a framework 413.
-pub const MAX_REQUEST_BODY_BYTES: usize = 1 << 20;
+// ---------------------------------------------------------------------------
+// Body admission policy: NO request-body cap on any listener.
+//
+// `app_for` mounts `DefaultBodyLimit::disable()` instead of a `max(..)` cap, so the
+// transport never refuses a request body before an endpoint (or a bridged Comfy /
+// harness route) reads it. This is the same unlimited admission the standalone
+// Comfy and provider hosts already use (`packages/typecrate/comfy/src/cloud_http.rs`,
+// `packages/typecrate/provider/src/bin/server.rs`).
+//
+// `disable()` is a request extension consumed by axum's `Json`/`Bytes`/`String`/
+// `Form` extractors; it also turns off axum's own 2 MiB default, so omitting the
+// layer would NOT be equivalent - an extractor would still inherit that default.
+// The harness bridge reads `Request` and streams the body itself, so this layer never
+// governed it in the first place; the harness owns its own admission policy (also no
+// byte cap in the unrestricted-admission wave) as a harness contract, not a services
+// transport cap.
+// ---------------------------------------------------------------------------
 
 /// Shared state for every route. Cloneable by design: axum clones it per request
 /// handle, so it must stay a cheap handle (paths/`Arc`s), never a workspace full of
@@ -334,6 +332,24 @@ async fn route_metadata_listing() -> Response {
 // unconditionally rather than echoed - the same reasoning the TS comment gives, and the reason a
 // cross-origin playground on another device can talk to this server at all.
 //
+// What this crate adds to the TS header set (still additive to the same wildcard policy):
+//
+//   * `Access-Control-Expose-Headers: *`, so every response header of a non-credentialed
+//     request is readable from a cross-origin page. Without it a browser can read only the
+//     CORS-safelisted response headers, which would hide an endpoint's `location`/`allow` and
+//     every custom header a Comfy/provider route returns.
+//   * NO `Access-Control-Allow-Credentials`: the origin policy is NOT authentication, and
+//     Fetch forbids combining credentialed requests with a `*` origin. Removing the header
+//     here also means an endpoint cannot opt the transport into credentials by setting it.
+//   * a preflight that validates and ECHOES the requested method/header list instead of only
+//     restating `*`. Fetch's wildcard is special-cased to NOT authorise `Authorization`, so a
+//     browser bearer-token preflight would fail against a bare `*`; the echo lists
+//     `authorization` explicitly (see `requested_headers`).
+//
+// Every `Origin` value is accepted, including the literal `null` a sandboxed document sends:
+// the policy is `*`, so nothing parses or rejects an Origin. The preflight answer is keyed on
+// `Access-Control-Request-Method`, never on `Origin`.
+//
 // What is deliberately NOT copied from TS: the `307` worker-redirect tier. That tier exists
 // because the TS gateway forks one worker process per endpoint group and answers the gateway's own
 // request with a redirect to the worker's port. Here every listener is IN-PROCESS and each one is
@@ -365,13 +381,25 @@ async fn route_metadata_listing() -> Response {
 const PRIVATE_NETWORK_ALLOW_HEADER: HeaderName =
     HeaderName::from_static("access-control-allow-private-network");
 
-/// The value the three `Access-Control-Allow-*` headers carry: this host answers every origin,
-/// every verb and every header, exactly as the TS gateway does (`allowMethods: ['*']`,
-/// `allowHeaders: ['*']`).
+/// The value the `Access-Control-Allow-*`/`Access-Control-Expose-Headers` headers carry: this
+/// host answers every origin, every verb and every header, exactly as the TS gateway does
+/// (`allowMethods: ['*']`, `allowHeaders: ['*']`).
 const GATEWAY_ALLOW_ALL: &str = "*";
 
-/// Adds the gateway's four cross-origin headers to `response`, replacing anything a handler set
+/// `Authorization` is the one request header Fetch's wildcard explicitly does not cover:
+/// `Access-Control-Allow-Headers: *` never authorises it, so a preflight has to name it.
+/// Lowercase because `HeaderName` normalises to lowercase and this string is compared after
+/// that normalisation.
+const AUTHORIZATION_HEADER_NAME: &str = "authorization";
+
+/// Adds the transport's cross-origin header set to `response`, replacing anything a handler set
 /// for them so the advertised policy is the transport's, not one endpoint can quietly narrow.
+///
+/// Five headers: the TS host's `Allow-Origin`, `Allow-Methods`, `Allow-Headers` and
+/// `Allow-Private-Network`, plus `Expose-Headers: *` so a cross-origin page can read every
+/// response header of this non-credentialed surface. `Allow-Credentials` is removed rather than
+/// left to a handler: a `*` origin and credentials cannot be combined by Fetch, and this host
+/// has no authentication that credentials would protect.
 #[must_use]
 fn with_gateway_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
@@ -387,11 +415,125 @@ fn with_gateway_headers(mut response: Response) -> Response {
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(GATEWAY_ALLOW_ALL),
     );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(GATEWAY_ALLOW_ALL),
+    );
     // The PNA answer is `true` (not an echo): a client that did not ask for it ignores the
     // header, and a client that did must not have to re-negotiate after a redirect.
     headers.insert(
         PRIVATE_NETWORK_ALLOW_HEADER,
         HeaderValue::from_static("true"),
+    );
+    // Removed, not merely unset: an endpoint that authored one must not be able to turn this
+    // wildcard-origin transport into a credentialed one.
+    headers.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+
+    response
+}
+
+/// The preflight's requested method, returned only when it is a legal HTTP method token.
+///
+/// `Method::from_bytes` (http-1.5.0 `src/method.rs`) rejects spaces/control characters, so a
+/// hostile `Access-Control-Request-Method` can never be reflected verbatim into a response
+/// header. `None` (absent or malformed) leaves the wildcard `*` in place.
+#[must_use]
+fn requested_method(request: &Request) -> Option<Method> {
+    request
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Method::from_bytes(value.as_bytes()).ok())
+}
+
+/// The preflight's requested header names, validated and echoed back in request order.
+///
+/// * every candidate is parsed as a [`HeaderName`], which both validates the field-name grammar
+///   and normalises it to lowercase; an invalid name is skipped rather than reflected;
+/// * duplicates collapse, so the echoed list is stable;
+/// * `authorization` is appended when the browser omitted it, because Fetch's
+///   `Access-Control-Allow-Headers: *` wildcard explicitly does NOT cover `Authorization`.
+///   This is the "all headers" promise made concrete: the client may send a bearer token
+///   without a second handshake, and no endpoint has to know about the caveat;
+/// * `None` (no header, or no legal name at all) leaves the wildcard `*` in place.
+#[must_use]
+fn requested_headers(request: &Request) -> Option<String> {
+    let raw = request
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_HEADERS)?
+        .to_str()
+        .ok()?;
+
+    let mut names: Vec<String> = Vec::new();
+    for candidate in raw.split(',') {
+        let candidate = candidate.trim();
+        // An empty segment is the normal trailing case (`"a, b,"`), never a name.
+        if candidate.is_empty() {
+            continue;
+        }
+        let Ok(name) = HeaderName::from_bytes(candidate.as_bytes()) else {
+            continue;
+        };
+        let name = name.as_str().to_owned();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+
+    if names.is_empty() {
+        return None;
+    }
+    if !names
+        .iter()
+        .any(|name| name.as_str() == AUTHORIZATION_HEADER_NAME)
+    {
+        names.push(AUTHORIZATION_HEADER_NAME.to_owned());
+    }
+
+    Some(names.join(", "))
+}
+
+/// Inserts a header whose value was already validated as ASCII (method name, header-name list,
+/// or a static `Vary` token list). A conversion failure is therefore unreachable; it degrades to
+/// leaving the wildcard from [`with_gateway_headers`] in place instead of panicking in
+/// a request path.
+fn insert_header_value(response: &mut Response, name: HeaderName, value: &str) {
+    if let Ok(value) = HeaderValue::from_str(value) {
+        response.headers_mut().insert(name, value);
+    }
+}
+
+/// The preflight answer: a body-less `204` with the transport header set, refined with the
+/// method/header list the browser actually asked for.
+///
+/// `Access-Control-Allow-Origin`/`Expose-Headers` stay `*`; the caller's `Origin` is never read,
+/// so every origin (including `null`) gets the same answer. `Allow-Methods`/`Allow-Headers` echo
+/// the validated request values; both fall back to `*`, which is the same permissive answer the
+/// transport publishes on actual responses.
+///
+/// `Vary` is set because the `204` now depends on the two preflight request headers - without
+/// it a shared cache could replay one method/header list's answer for another.
+fn preflight_response(request: &Request) -> Response {
+    let mut response = with_gateway_headers(StatusCode::NO_CONTENT.into_response());
+
+    if let Some(method) = requested_method(request) {
+        insert_header_value(
+            &mut response,
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            method.as_str(),
+        );
+    }
+    if let Some(headers) = requested_headers(request) {
+        insert_header_value(
+            &mut response,
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            &headers,
+        );
+    }
+    insert_header_value(
+        &mut response,
+        header::VARY,
+        "Access-Control-Request-Method, Access-Control-Request-Headers",
     );
 
     response
@@ -417,14 +559,14 @@ async fn gateway(request: Request, next: Next) -> Response {
     if is_cors_preflight(&request) {
         // Body-less by definition (`204` means "no body", and the CORS answer is the whole
         // response), so no media type is claimed and no body is drained.
-        return with_gateway_headers(StatusCode::NO_CONTENT.into_response());
+        return preflight_response(&request);
     }
 
     with_gateway_headers(next.run(request).await)
 }
 
-/// The whole HTTP surface of ONE listener: generated routes + the shared body cap +
-/// the gateway header and preflight layer, frozen with `state`.
+/// The whole HTTP surface of ONE listener: generated routes + the unlimited body-admission
+/// layer + the gateway header and preflight layer, frozen with `state`.
 ///
 /// `port` selects WHICH listener is being built and is the same value the route files
 /// declare with their optional `, port:` trailer (see
@@ -451,8 +593,8 @@ async fn gateway(request: Request, next: Next) -> Response {
 /// listener) keeps all four.
 ///
 /// Layer order is load-bearing and is identical for every listener: `.layer` only
-/// affects routes registered *before* it, so the body limit is applied after
-/// `register_routes` (covering every generated route on this listener) and
+/// affects routes registered *before* it, so [`DefaultBodyLimit::disable`] is applied
+/// after `register_routes` (covering every generated route on this listener) and
 /// `.with_state` comes last of the state-bearing chain to erase `AppState` from the
 /// router type, which is what lets `app_for` return the plain `axum::Router` the bin
 /// and the tests both serve. The gateway layer rides on the OUTSIDE of all of it, so
@@ -468,8 +610,8 @@ async fn gateway(request: Request, next: Next) -> Response {
 /// exact rules, each with the axum source that produces it, are in `src/server/request_log.rs`.
 ///
 /// The builtin browser surface is registered in the same position on purpose: the four
-/// routes above are added before `.layer(DefaultBodyLimit::max(..))`, so the one body
-/// cap covers them too and there is no route outside the limit.
+/// routes above are added before `.layer(DefaultBodyLimit::disable())`, so no builtin
+/// can sit behind a different body policy than the generated route table.
 ///
 /// Nothing here shadows a discovered route silently. The four paths are reserved, and
 /// a route file that registers one of them with `GET` on the DEFAULT listener hits
@@ -503,9 +645,10 @@ pub fn app_for(port: Option<u16>, state: AppState) -> Router {
         router
     };
 
-    let router = router
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .with_state(state);
+    // Unlimited body admission for EVERY listener, default or declared. `disable()` also
+    // turns off axum's own 2 MiB default, so an extractor cannot silently inherit a cap
+    // when the transport claims there is none. See the "Body admission policy" block above.
+    let router = router.layer(DefaultBodyLimit::disable()).with_state(state);
 
     // The per-request line (`src/server/request_log.rs`) rides on the MATCHED routes of THIS
     // listener, and `route_layer` is the axum mechanism that means exactly that:
@@ -521,10 +664,11 @@ pub fn app_for(port: Option<u16>, state: AppState) -> Router {
     //     before the router is consulted - produces no line at all, while a bare `OPTIONS` is
     //     still routed and still logged;
     //   * it is OUTSIDE `DefaultBodyLimit` (added after it, therefore the outer one), so the
-    //     request path stays `gateway -> log -> body limit -> route` and the pinned `413`/`405`/
-    //     `404` answers of `tests/server_http.rs` come from the same chain they came from before:
-    //     `log_request` reads only the method and the URI, and hands the request and the response
-    //     to `Next` untouched.
+    //     request path stays `gateway -> log -> disabled body limit -> route` and the
+    //     `405`/`404` answers of `tests/server_http.rs` come from the same chain they came from
+    //     before: `log_request` reads only the method and the URI, and hands the request and the
+    //     response to `Next` untouched. There is no `413` in this chain any more - the body
+    //     layer is present but disabled, so every body reaches the route that asked for it.
     //
     // `has_routes` is the guard `route_layer` requires: a router built for a port nothing
     // declared mounts ZERO routes, and axum panics on a layer with nothing to wrap
@@ -541,7 +685,7 @@ pub fn app_for(port: Option<u16>, state: AppState) -> Router {
     router
         // Outermost, so a preflight is answered before the router is consulted AND
         // every response - including a `101` upgrade and a bare 404 - carries the
-        // same four headers.
+        // same five cross-origin headers.
         .layer(middleware::from_fn(gateway))
 }
 
@@ -549,9 +693,9 @@ pub fn app_for(port: Option<u16>, state: AppState) -> Router {
 ///
 /// The signature is unchanged from before route files could declare ports, and so is
 /// everything it builds: the unported groups (the ones written without `, port:`), the
-/// four builtins, the body cap, the state and the gateway layer, in the same order.
-/// That is what keeps the README's claim true - a test that serves `app(state)` and the
-/// executable's default listener run the same router - while the extra listeners the bin
+/// four builtins, the unlimited body layer, the state and the gateway layer, in the same
+/// order. That is what keeps the README's claim true - a test that serves `app(state)` and
+/// the executable's default listener run the same router - while the extra listeners the bin
 /// binds are `app_for(Some(port), state)` beside it.
 pub fn app(state: AppState) -> Router {
     app_for(None, state)
@@ -709,15 +853,20 @@ mod tests {
         assert!(!is_cors_preflight(&with_header));
     }
 
-    /// The published policy, byte for byte, and the two things the decorator must not do: change
-    /// the status it is handed, or leave an endpoint's narrower `Access-Control-Allow-Origin`
-    /// standing under the gateway's (`insert`, not `entry`, is what makes the transport win).
+    /// The published policy, byte for byte, and the three things the decorator must not do:
+    /// change the status it is handed, leave an endpoint's narrower `Access-Control-Allow-Origin`
+    /// standing under the gateway's (`insert`, not `entry`, is what makes the transport win), or
+    /// leave a handler-authored `Access-Control-Allow-Credentials` on a wildcard-origin response.
     #[test]
     fn the_gateway_layer_publishes_the_cross_origin_headers_it_promises() {
         let mut authored = HeaderMap::new();
         authored.insert(
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             HeaderValue::from_static("http://example.invalid"),
+        );
+        authored.insert(
+            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
         );
         let response = with_gateway_headers((authored, "a body").into_response());
         let headers = response.headers();
@@ -726,11 +875,12 @@ mod tests {
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             header::ACCESS_CONTROL_ALLOW_METHODS,
             header::ACCESS_CONTROL_ALLOW_HEADERS,
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
         ] {
             assert_eq!(
                 headers.get(&name).and_then(|value| value.to_str().ok()),
                 Some(GATEWAY_ALLOW_ALL),
-                "{name} must be the wildcard the TS host publishes"
+                "{name} must be the wildcard the transport publishes"
             );
         }
         assert_eq!(
@@ -738,6 +888,13 @@ mod tests {
                 .get(PRIVATE_NETWORK_ALLOW_HEADER)
                 .and_then(|value| value.to_str().ok()),
             Some("true")
+        );
+        // A `*` origin cannot be combined with credentials, and this host has no auth that
+        // would need them; the transport removes whatever a handler authored.
+        assert_eq!(
+            headers.get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS),
+            None,
+            "credentials must never be advertised next to a wildcard origin"
         );
         // Exactly one copy of each, whatever the handler already sent.
         assert_eq!(
@@ -749,6 +906,140 @@ mod tests {
             "a duplicated CORS header is a browser-level rejection"
         );
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// A preflight is no longer a bare `*` echo: it names the method the browser will send and
+    /// every legal header it asked for, with `authorization` explicit because Fetch's wildcard
+    /// never authorises that one. Invalid names are dropped instead of reflected, and `Vary`
+    /// makes the per-request answer cache-safe.
+    #[test]
+    fn a_preflight_echoes_the_requested_method_and_headers() {
+        let request = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/v1/services/pets")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "PATCH")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "authorization, content-type, x-probe, bad header, x-probe",
+            )
+            .body(Body::empty())
+            .expect("a request the builder can represent");
+        let response = preflight_response(&request);
+        let headers = response.headers();
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            headers
+                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+                .and_then(|value| value.to_str().ok()),
+            Some("PATCH")
+        );
+        assert_eq!(
+            headers
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .and_then(|value| value.to_str().ok()),
+            Some("authorization, content-type, x-probe"),
+            "legal names are echoed once each, in request order; an invalid name is dropped"
+        );
+        assert_eq!(
+            headers
+                .get(header::VARY)
+                .and_then(|value| value.to_str().ok()),
+            Some("Access-Control-Request-Method, Access-Control-Request-Headers")
+        );
+        // The origin and expose answer are still the wildcard, whatever `Origin` said (it is
+        // not read at all, so a sandboxed document's `null` is accepted like every other).
+        assert_eq!(
+            headers
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some(GATEWAY_ALLOW_ALL)
+        );
+        assert_eq!(
+            headers
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|value| value.to_str().ok()),
+            Some(GATEWAY_ALLOW_ALL)
+        );
+        assert_eq!(
+            headers
+                .get(PRIVATE_NETWORK_ALLOW_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(headers.get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS), None);
+    }
+
+    /// `Authorization` is appended even when the browser's requested list omits it (a non-browser
+    /// client may send it without a preflight; echoing it costs nothing), while an absent or
+    /// malformed request list keeps the transport's wildcard.
+    #[test]
+    fn a_preflight_adds_authorization_and_falls_back_to_the_wildcard() {
+        let with_other_headers = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/v1/services/pets")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "content-type, x-probe",
+            )
+            .body(Body::empty())
+            .expect("a request the builder can represent");
+        assert_eq!(
+            preflight_response(&with_other_headers)
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .and_then(|value| value.to_str().ok()),
+            Some("content-type, x-probe, authorization"),
+            "the wildcard's Authorization caveat must be handled explicitly"
+        );
+
+        let without_headers = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/v1/services/pets")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(Body::empty())
+            .expect("a request the builder can represent");
+        let response = preflight_response(&without_headers);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .and_then(|value| value.to_str().ok()),
+            Some(GATEWAY_ALLOW_ALL)
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+                .and_then(|value| value.to_str().ok()),
+            Some("GET")
+        );
+
+        let malformed_method = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/v1/services/pets")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET POST")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "not a header")
+            .body(Body::empty())
+            .expect("a request the builder can represent");
+        let response = preflight_response(&malformed_method);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+                .and_then(|value| value.to_str().ok()),
+            Some(GATEWAY_ALLOW_ALL),
+            "a method that is not an HTTP token is never reflected"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .and_then(|value| value.to_str().ok()),
+            Some(GATEWAY_ALLOW_ALL),
+            "a list with no legal header names keeps the wildcard"
+        );
     }
 
     // -------------------------------------------------------------------
@@ -1088,9 +1379,9 @@ mod tests {
         }
     }
 
-    /// The gateway layer is outside EVERY listener, declared or not: the four cross-origin
+    /// The gateway layer is outside EVERY listener, declared or not: the five cross-origin
     /// headers ride on a 200 from an extra port, and a preflight is still answered before
-    /// routing there.
+    /// routing there with the requested method echoed.
     #[tokio::test]
     async fn an_extra_listener_still_answers_through_the_gateway_layer() {
         let (base, handle) = serve_ephemeral(app_for(Some(DECLARED_PORT), scratch_state())).await;
@@ -1106,6 +1397,7 @@ mod tests {
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             header::ACCESS_CONTROL_ALLOW_METHODS,
             header::ACCESS_CONTROL_ALLOW_HEADERS,
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
         ] {
             assert_eq!(
                 response
@@ -1123,14 +1415,35 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("true")
         );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS),
+            None
+        );
 
         let preflight = client
             .request(reqwest::Method::OPTIONS, format!("{base}{SHARED_PATH}"))
             .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "x-probe")
             .send()
             .await
             .expect("the extra listener answers a preflight");
         assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+                .and_then(|value| value.to_str().ok()),
+            Some("GET")
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .and_then(|value| value.to_str().ok()),
+            Some("x-probe, authorization")
+        );
 
         handle.abort();
     }

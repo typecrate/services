@@ -47,8 +47,7 @@ mod native {
     use typecrate_services::logging::{self, LEVEL_ENV};
     use typecrate_services::server::tls::{self, TlsSettings};
     use typecrate_services::server::{
-        AppState, MAX_REQUEST_BODY_BYTES, app_for, declared_ports, default_database_root,
-        normalize_lexically,
+        AppState, app_for, declared_ports, default_database_root, normalize_lexically,
     };
 
     /// Exit code for a clean Ctrl+C/SIGTERM shutdown.
@@ -240,8 +239,10 @@ WHERE IT ANSWERS (framework builtins of the DEFAULT listener, not endpoint route
     server: a write failure (a closed stdout) is dropped, not panicked.
 
 SECURITY:
-    Requests are unauthenticated and there is no Origin/CORS gate yet, so publish
-    this server on a trusted LAN only - never straight onto the public internet.
+    Requests are unauthenticated and CORS is fully permissive (every origin
+    including null, every method and header, with all response headers exposed
+    and no credentials), so publish this server on a trusted LAN only - never straight onto the public internet.
+    There is no request-body cap on any listener: an endpoint reads whatever body the client sends.
     Plain HTTP is the default; --tls-cert/--tls-key make every listener HTTPS so
     an HTTPS page can call it without tripping mixed content. The certificate
     must be trusted by the browser (a private address needs a local CA, e.g.
@@ -698,7 +699,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
 
     /// The address-facing banner lines. Pure so the exact wording is unit-testable -
     /// `lan_ip` is the caller's probe result, never read here, and the remaining
-    /// facts (`database root`, body cap) are printed by `serve`, which is where
+    /// facts (`database root`, body admission) are printed by `serve`, which is where
     /// `AppState` is in scope.
     fn banner_lines(scheme: &str, local: SocketAddr, lan_ip: Option<IpAddr>) -> Vec<String> {
         let port = local.port();
@@ -957,7 +958,7 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
         };
         println!("typecrate-services-server listening on {local} - {surface}");
         println!("  database root:    {}", state.database_root.display());
-        println!("  max request body: {MAX_REQUEST_BODY_BYTES} bytes");
+        println!("  max request body: unlimited");
         println!("  routes:           generated at build time (Ctrl+C to stop)");
 
         // `banner_lines` only consumes the probe for a wildcard bind (an explicit

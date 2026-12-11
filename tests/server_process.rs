@@ -47,9 +47,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Child;
 
 use typecrate_services::logging::LEVEL_ENV;
-use typecrate_services::server::{
-    MAX_REQUEST_BODY_BYTES, REQUEST_LOG_PREFIX, ROUTE_METADATA_PATH, normalize_lexically,
-};
+use typecrate_services::server::{REQUEST_LOG_PREFIX, ROUTE_METADATA_PATH, normalize_lexically};
 
 /// How long the child may take to print its first stdout line before it counts as hung. The
 /// debug binary starts in well under a second; this only catches a real stall.
@@ -312,7 +310,7 @@ async fn the_executable_prints_the_request_line_on_its_own_stdout() {
     );
     assert_eq!(
         process.stdout.get(1).expect("the banner continues"),
-        &format!("  max request body: {MAX_REQUEST_BODY_BYTES} bytes")
+        "  max request body: unlimited"
     );
 
     assert_eq!(
@@ -357,9 +355,10 @@ async fn the_executable_drops_the_request_line_at_warn() {
     // The banner survives ANY `RUST_LOG`, because it is `println!` rather than a `tracing` event:
     // a start with no request lines is not a start with no output.
     assert!(
-        process.stdout.contains(&format!(
-            "  max request body: {MAX_REQUEST_BODY_BYTES} bytes"
-        )),
+        process
+            .stdout
+            .iter()
+            .any(|line| line == "  max request body: unlimited"),
         "the banner is not filtered: {:#?}",
         process.stdout
     );

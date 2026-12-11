@@ -8,12 +8,12 @@
 //!     reachable through `app()` (R2), including 404/405 for what is not registered;
 //!   * the shared `AppState` is carried by the router and never leaks a filesystem
 //!     path into a response (R3);
-//!   * method handling, JSON validation and the server-side body cap behave as
-//!     documented (R3);
+//!   * method handling, JSON validation and unlimited request-body admission (no
+//!     transport-level cap on any listener) behave as documented (R3);
 //!   * the two REST samples answer the documented CRUD contract over a real store file
 //!     below `AppState::database_root`: `201` + `location`, `204`, the `404`/`400`/`415`/
-//!     `422`/`413`/`500` bodies, the `?city=` filter, the id rule, and lazy file creation
-//!     (R3);
+//!     `422`/`500` bodies, the `?city=` filter, the id rule, and lazy file creation
+//!     (R3; an oversized JSON body is accepted - there is no transport cap);
 //!   * the builtin browser surface (T18) - the embedded playground document at
 //!     `GET /` and the generated endpoint listing at `GET /v1/services/routes` -
 //!     serves the documented content type and security headers, lists exactly what
@@ -53,26 +53,41 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use reqwest::header::ACCESS_CONTROL_ALLOW_CREDENTIALS;
+use reqwest::header::ACCESS_CONTROL_ALLOW_HEADERS;
+use reqwest::header::ACCESS_CONTROL_ALLOW_METHODS;
+use reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN;
+use reqwest::header::ACCESS_CONTROL_EXPOSE_HEADERS;
+use reqwest::header::ACCESS_CONTROL_REQUEST_HEADERS;
+use reqwest::header::ACCESS_CONTROL_REQUEST_METHOD;
 use reqwest::header::ALLOW;
 use reqwest::header::CACHE_CONTROL;
 use reqwest::header::CONTENT_SECURITY_POLICY;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::header::HeaderName;
 use reqwest::header::LOCATION;
+use reqwest::header::ORIGIN;
 use reqwest::header::REFERRER_POLICY;
 use reqwest::header::X_CONTENT_TYPE_OPTIONS;
 use serde_json::Value as JsonValue;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use typecrate_services::server::{
-    AppState, MAX_REQUEST_BODY_BYTES, app, app_for, declared_ports, normalize_lexically,
-};
+use typecrate_services::server::{AppState, app, app_for, declared_ports, normalize_lexically};
 
 /// Seconds a shutdown is allowed to take before the test calls it hung. Graceful
 /// shutdown here is "stop accepting, finish what is in flight", which is
 /// sub-millisecond for these handlers; 5s only catches a real hang.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A body comfortably above the transport's OLD 1 MiB cap and the REST test payloads:
+/// 2 MiB is cheap enough for CI (a few requests per run) and is the smallest size that
+/// would have been a framework `413` before `DefaultBodyLimit::disable()`.
+const LARGE_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// The PNA header is not in `reqwest::header`, so the wire name is spelled once.
+const PRIVATE_NETWORK_ALLOW_HEADER: HeaderName =
+    HeaderName::from_static("access-control-allow-private-network");
 
 /// The `GET /v1/services/health` body, fixed by the endpoint contract. The
 /// npm/crate version is part of it, so a version bump is an explicit edit here
@@ -457,29 +472,29 @@ async fn post_echo_rejects_a_value_that_is_not_a_string() {
 }
 
 #[tokio::test]
-async fn post_echo_refuses_a_body_over_the_server_cap_with_413() {
-    let server = TestServer::start(AppState::new(scratch_root("echo-too-large"))).await;
+async fn post_echo_accepts_a_body_over_one_mib() {
+    let server = TestServer::start(AppState::new(scratch_root("echo-large"))).await;
 
-    // Just over `server::MAX_REQUEST_BODY_BYTES`, which is the layer in `app()` -
-    // this test pins MY limit, not a handler's behaviour.
-    let oversized = format!(
-        r#"{{"value": "{}"}}"#,
-        "x".repeat(MAX_REQUEST_BODY_BYTES + 1024)
-    );
+    // 2 MiB: the request the old `DefaultBodyLimit::max(1 MiB)` refused with 413. The echo
+    // route is a `Json<...>` extractor, i.e. exactly the endpoint shape the removed layer
+    // governed, so a 200 + the round-tripped value proves no transport cap is left.
+    let filler = "x".repeat(LARGE_BODY_BYTES);
+    let body = format!(r#"{{"value": "{filler}"}}"#);
 
     let response = client()
         .post(server.url("/v1/services/echo"))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(oversized)
+        .body(body)
         .send()
         .await
         .expect("the request reaches the server");
 
-    // 413 as a number: the `http` crate has renamed this status once already, and
-    // the wire value is what the caller sees. Source of the code is axum-core 0.5.6
-    // `src/extract/rejection.rs:41` (`LengthLimitError` = PAYLOAD_TOO_LARGE, "Failed
-    // to buffer the request body"), which is what a body over the limit produces.
-    assert_eq!(response.status().as_u16(), 413);
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.text().await.expect("the echoed body is readable"),
+        format!(r#"{{"value":"{filler}"}}"#),
+        "the whole 2 MiB value round-trips; no bytes were clipped"
+    );
 
     server.shutdown().await;
 }
@@ -789,10 +804,6 @@ const OTHER_UNKNOWN_ID: u64 = 4242;
 /// `scripts/check-playground.mjs` repeats the same bytes in its fixtures.
 const REJECT_MEDIA_TYPE: &str = "Expected request with `Content-Type: application/json`";
 
-/// The body of the server-level body-cap rejection (413), which the `DefaultBodyLimit` layer
-/// in `app()` produces before any endpoint sees the request.
-const REJECT_BODY_TOO_LARGE: &str = "Failed to buffer the request body: length limit exceeded";
-
 /// Every rejection an extractor produces is plain text, while every 404/500 an endpoint
 /// produces is JSON. Asserting the media type alongside the status is what tells the two
 /// apart, i.e. what proves a response came from the handler and not from the framework.
@@ -975,12 +986,8 @@ async fn rest_body_rejections_are_the_frameworks_own_and_change_no_record() {
         assert_eq!(created.status, reqwest::StatusCode::CREATED);
         let untouched = format!("[{}]", created.body);
 
-        // Just over `server::MAX_REQUEST_BODY_BYTES`, i.e. the layer's answer, not a handler's.
-        let oversized = format!(
-            r#"{{"name": "{}"}}"#,
-            "x".repeat(MAX_REQUEST_BODY_BYTES + 1024)
-        );
-
+        // The extractor rules, one case per rejection class; a >1 MiB VALID body is covered
+        // separately below, because the transport must no longer refuse it before serde sees it.
         for (method, path, body, media_type, status, text) in [
             (
                 reqwest::Method::POST,
@@ -1038,14 +1045,6 @@ async fn rest_body_rejections_are_the_frameworks_own_and_change_no_record() {
                 reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 REJECT_MEDIA_TYPE,
             ),
-            (
-                reqwest::Method::POST,
-                sample.collection,
-                Some(oversized.as_str()),
-                Some("application/json"),
-                reqwest::StatusCode::PAYLOAD_TOO_LARGE,
-                REJECT_BODY_TOO_LARGE,
-            ),
             // The same DTOs back `PUT` and `PATCH`, so the same rules answer them; PATCH takes
             // a subset DTO, which is why `{}` is valid there but not for a whole-record `PUT`.
             (
@@ -1076,7 +1075,7 @@ async fn rest_body_rejections_are_the_frameworks_own_and_change_no_record() {
             assert_eq!(rejected.body, text);
         }
 
-        // None of the ten requests above moved a byte.
+        // None of the nine requests above moved a byte.
         let listed = send(
             &client,
             &server,
@@ -1089,6 +1088,54 @@ async fn rest_body_rejections_are_the_frameworks_own_and_change_no_record() {
         assert_eq!(
             store.read_store(&sample).as_deref(),
             Some(untouched.as_str())
+        );
+
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn rest_post_accepts_a_body_over_one_mib_on_the_json_extractor() {
+    // The REST collection is a `Json<PetInput>/Json<LocationInput>` extractor - the exact route
+    // shape the removed 1 MiB `DefaultBodyLimit` used to refuse. A 2 MiB unknown field is legal
+    // input (unknown keys are ignored and never stored), so a 201 with the normal record proves
+    // the transport admitted the body and only serde's schema decided its content.
+    for sample in rest_samples() {
+        let store = StoreFixture::new(&format!("rest-large-body-{}", sample.store_dir));
+        let server = TestServer::start(store.state()).await;
+        let client = client();
+
+        let mut input: JsonValue =
+            serde_json::from_str(sample.post_body).expect("the sample POST body is JSON");
+        input
+            .as_object_mut()
+            .expect("the sample POST body is an object")
+            .insert(
+                "blob".to_owned(),
+                JsonValue::String("x".repeat(LARGE_BODY_BYTES)),
+            );
+        let body = input.to_string();
+
+        let created = send(
+            &client,
+            &server,
+            reqwest::Method::POST,
+            sample.collection,
+            Some(body.as_str()),
+        )
+        .await;
+
+        assert_eq!(
+            created.status,
+            reqwest::StatusCode::CREATED,
+            "{} refused a >1 MiB valid body",
+            sample.collection
+        );
+        assert_eq!(created.content_type.as_deref(), Some("application/json"));
+        assert_eq!(created.body, record(&sample, 1));
+        assert_eq!(
+            created.location.as_deref(),
+            Some(by_id_path(&sample, 1).as_str())
         );
 
         server.shutdown().await;
@@ -3497,6 +3544,196 @@ async fn a_port_listener_serves_only_the_groups_that_declare_it() {
 
     ported_listener.shutdown().await;
     default_listener.shutdown().await;
+}
+
+/// The transport's wildcard CORS set on a non-preflight response: every origin, method and
+/// header; every response header readable; PNA; never credentials.
+fn assert_wildcard_cors(response: &reqwest::Response) {
+    for name in [
+        ACCESS_CONTROL_ALLOW_ORIGIN,
+        ACCESS_CONTROL_ALLOW_METHODS,
+        ACCESS_CONTROL_ALLOW_HEADERS,
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+    ] {
+        assert_eq!(
+            header_value(response, name),
+            Some("*"),
+            "every response must carry the transport's wildcard CORS policy"
+        );
+    }
+    assert_eq!(
+        header_value(response, PRIVATE_NETWORK_ALLOW_HEADER),
+        Some("true"),
+        "a LAN browser must not lose the private-network allowance"
+    );
+    assert_eq!(
+        header_value(response, ACCESS_CONTROL_ALLOW_CREDENTIALS),
+        None
+    );
+}
+
+#[tokio::test]
+async fn cors_accepts_every_origin_and_preflights_echo_the_request() {
+    let server = TestServer::start(AppState::new(scratch_root("cors"))).await;
+    let client = client();
+
+    // A sandboxed document sends `Origin: null`; it is accepted like any other because the
+    // policy is `*` and nothing parses the Origin. The same set is on a routed success...
+    let health = client
+        .get(server.url("/v1/services/health"))
+        .header(ORIGIN, "null")
+        .send()
+        .await
+        .expect("health answers");
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+    assert_wildcard_cors(&health);
+
+    // ...and on an error the fallback produces (no route matched).
+    let missing = client
+        .get(server.url("/v1/services/does-not-exist"))
+        .header(ORIGIN, "http://example.invalid")
+        .send()
+        .await
+        .expect("the fallback answers");
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_wildcard_cors(&missing);
+
+    // A browser preflight for a bearer PATCH: `Authorization` must be named explicitly because
+    // Fetch's `*` wildcard never authorises it. The requested method/header list is echoed,
+    // validated and de-duplicated; ACAO/expose stay wildcard.
+    let preflight = client
+        .request(reqwest::Method::OPTIONS, server.url("/v1/services/pets"))
+        .header(ORIGIN, "null")
+        .header(ACCESS_CONTROL_REQUEST_METHOD, "PATCH")
+        .header(
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            "authorization, content-type, x-probe, x-probe",
+        )
+        .send()
+        .await
+        .expect("the preflight is answered");
+    assert_eq!(preflight.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        header_value(&preflight, ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some("*")
+    );
+    assert_eq!(
+        header_value(&preflight, ACCESS_CONTROL_EXPOSE_HEADERS),
+        Some("*")
+    );
+    assert_eq!(
+        header_value(&preflight, PRIVATE_NETWORK_ALLOW_HEADER),
+        Some("true")
+    );
+    assert_eq!(
+        header_value(&preflight, ACCESS_CONTROL_ALLOW_CREDENTIALS),
+        None
+    );
+    assert_eq!(
+        header_value(&preflight, ACCESS_CONTROL_ALLOW_METHODS),
+        Some("PATCH"),
+        "the preflight names the verb the browser will send"
+    );
+    assert_eq!(
+        header_value(&preflight, ACCESS_CONTROL_ALLOW_HEADERS),
+        Some("authorization, content-type, x-probe"),
+        "requested names are echoed once each, with authorization kept explicit"
+    );
+    assert_eq!(
+        header_value(&preflight, CONTENT_TYPE),
+        None,
+        "a 204 claims no media type"
+    );
+    assert_eq!(
+        preflight.text().await.expect("the 204 body is readable"),
+        "",
+        "a preflight has no body"
+    );
+
+    // No requested header list keeps the permissive wildcard; the method is still echoed and
+    // the arbitrary Origin (including a non-null one) is not used to reject anything.
+    let plain = client
+        .request(reqwest::Method::OPTIONS, server.url("/v1/services/health"))
+        .header(ORIGIN, "http://example.invalid")
+        .header(ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .send()
+        .await
+        .expect("the second preflight is answered");
+    assert_eq!(plain.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        header_value(&plain, ACCESS_CONTROL_ALLOW_METHODS),
+        Some("GET")
+    );
+    assert_eq!(
+        header_value(&plain, ACCESS_CONTROL_ALLOW_HEADERS),
+        Some("*"),
+        "a preflight that asks for no headers keeps the wildcard"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn comfy_declared_listener_accepts_a_workflow_body_over_one_mib() {
+    let store = StoreFixture::new("comfy-large-body");
+    let workflows = TestServer::serve_for(Some(COMFY_WORKFLOWS_PORT), store.state()).await;
+    let gateway = TestServer::serve_for(Some(COMFY_GATEWAY_PORT), store.state()).await;
+    let client = client();
+
+    // A real, valid `POST /v1/comfy/workflows` body whose `raw` document is 2 MiB. The Comfy
+    // router reads the body itself, so a 200 here proves the DECLARED listener has no
+    // transport-level admission cap either - the same rule as the default listener.
+    let filler = "x".repeat(LARGE_BODY_BYTES);
+    let body = format!(r#"{{"name":"large","raw":{{"blob":"{filler}"}}}}"#);
+    let response = client
+        .post(workflows.url("/v1/comfy/workflows"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .expect("the declared listener answers");
+
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        header_value(&response, CONTENT_TYPE),
+        Some("application/json")
+    );
+    let answer: JsonValue = response.json().await.expect("the workflow answer is JSON");
+    // `id`/dates are generated, but everything derived from the request is exact: the name
+    // survived, the 2 MiB raw document was accepted, and no node/tag was invented from it.
+    assert_eq!(answer["workflow"]["name"], json!("large"));
+    assert_eq!(answer["workflow"]["description"], JsonValue::Null);
+    assert_eq!(answer["workflow"]["nodeCount"], json!(0));
+    assert_eq!(answer["workflow"]["tags"], json!([]));
+    assert_eq!(answer["workflow"]["inputFields"], json!([]));
+    assert!(
+        answer["workflow"]["id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "the created workflow must carry its generated id: {answer}"
+    );
+
+    // The 2 MiB document really reached the store (it is not silently truncated): the created
+    // workflow is readable on the GATEWAY listener (the item route lives there, while the
+    // collection create lives on the workflows worker) and its raw blob is the full filler.
+    let id = answer["workflow"]["id"]
+        .as_str()
+        .expect("the workflow id is a string");
+    let fetched = client
+        .get(gateway.url(&format!("/v1/comfy/workflows/{id}")))
+        .send()
+        .await
+        .expect("the created workflow is readable");
+    assert_eq!(fetched.status(), reqwest::StatusCode::OK);
+    let document: JsonValue = fetched.json().await.expect("the workflow is JSON");
+    assert_eq!(
+        document["workflow"]["raw"]["blob"].as_str().map(str::len),
+        Some(LARGE_BODY_BYTES),
+        "the whole raw document was persisted"
+    );
+
+    workflows.shutdown().await;
+    gateway.shutdown().await;
 }
 
 #[tokio::test]
