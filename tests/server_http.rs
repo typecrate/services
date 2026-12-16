@@ -2054,7 +2054,7 @@ fn route_table() -> JsonValue {
         {
             "method": "ANY",
             "path": "/v1/comfy/{*rest}",
-            "summary": "ComfyUI gateway resources (workflows, generations, media, preferences)",
+            "summary": "ComfyUI gateway resources (workflows, generations, media, preferences, chat history)",
             "port": 9000,
         },
         {
