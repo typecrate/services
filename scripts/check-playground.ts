@@ -19,7 +19,7 @@
 //
 // # How it runs without a browser
 //
-// jsdom (the workspace root's copy - this package installs nothing) builds the real
+// happy-dom (the workspace root's copy - this package installs nothing) builds the real
 // `playground.html` DOM, the real `playground.js` text is evaluated inside it, and only
 // the transport is replaced. Hermetic mode answers with `fixtureResponse`, whose bodies,
 // statuses and rejection texts are the exact bytes this crate's own endpoints produce
@@ -37,7 +37,7 @@
 //
 // # Exit codes
 //
-// 0 - all checks passed, or jsdom is unresolvable (a loud skip: the published package
+// 0 - all checks passed, or happy-dom is unresolvable (a loud skip: the published package
 //     installs no dev tooling, and `verify` must not need one);
 // 1 - at least one check failed;
 // 2 - bad usage, or `--base` points at a server that is not answering.
@@ -65,17 +65,16 @@ if (BASE && !/^https?:\/\/[^/]+\/?$/.test(BASE)) {
     process.exit(2);
 }
 
-let jsdomModule: any;
+let happyDomModule: any;
 try {
-    // @ts-expect-error jsdom has no types and this workspace installs no @types/jsdom
-    jsdomModule = await import('jsdom');
+    happyDomModule = await import('happy-dom');
 } catch (error) {
     const reason = error as { code?: string; message?: string };
-    console.log(`SKIPPED: jsdom is not resolvable from this package (${reason.code || reason.message}).`);
-    console.log('SKIPPED: run the check inside the repository, where the workspace root provides jsdom.');
+    console.log(`SKIPPED: happy-dom is not resolvable from this package (${reason.code || reason.message}).`);
+    console.log('SKIPPED: run the check inside the repository, where the workspace root provides happy-dom.');
     process.exit(0);
 }
-const { JSDOM, VirtualConsole } = jsdomModule;
+const { Window, VirtualConsoleLogLevelEnum } = happyDomModule;
 
 // ------------------------------------------------------------------------ fixtures
 
@@ -273,15 +272,40 @@ check(
     true,
 );
 
-// ---------------------------------------------------------------- jsdom scaffolding
+// ------------------------------------------------------------- happy-dom scaffolding
 
 const consoleErrors: string[] = [];
-const virtualConsole = new VirtualConsole();
-virtualConsole.on('jsdomError', (error: any) => consoleErrors.push(`jsdomError ${error && error.message}`));
-virtualConsole.on('error', (message: any) => consoleErrors.push(`console.error ${message}`));
 
 /**
- * Installs the recording transport in a jsdom window.
+ * Drains a happy-dom window's virtual console into `consoleErrors`. Uncaught script
+ * errors and explicit console.error calls both land here (happy-dom routes uncaught
+ * errors to the page console).
+ */
+function collectConsoleErrors(window: any) {
+    const printer = window.happyDOM.virtualConsolePrinter;
+    for (const entry of printer.read()) {
+        if (entry.level === VirtualConsoleLogLevelEnum.error || entry.type === 'assert') {
+            consoleErrors.push(`console.error ${entry.message.map(String).join(' ')}`);
+        }
+    }
+    printer.clear();
+}
+
+/** Creates a happy-dom window holding the served document, with scripts left to `eval`. */
+function createWindow() {
+    const window = new Window({
+        url: BASE || 'http://127.0.0.1:8000/',
+        // enableJavaScriptEvaluation stays off (the page script is evaluated explicitly
+        // below); treat the disabled script/style file loads as success so they do not
+        // surface as console errors.
+        settings: { handleDisabledFileLoadingAsSuccess: true },
+    });
+    window.document.write(assets.served['/']);
+    return window;
+}
+
+/**
+ * Installs the recording transport in a happy-dom window.
  *
  * The record (method, exact URL string, headers, body, fetch init) IS the evidence: the
  * page builds a URL string, so asserting that string is what pins the composer. The call
@@ -320,8 +344,9 @@ function instrument(window: any, handler?: (call: any, init: any) => Promise<any
         const [status, responseHeaders, body] = fixtureResponse(call.method, url, { body: init.body, headers });
         return Promise.resolve(new globalThis.Response(body, { status, headers: responseHeaders }));
     };
-    // jsdom implements neither fetch nor its classes; the page constructs `new Headers()`
-    // and `new AbortController()` on its own window, so those names have to exist there.
+    // The page constructs `new Headers()` and `new AbortController()` on its own window;
+    // define the Node implementations so the transport sees the init values Node's fetch
+    // understands.
     define('Headers', globalThis.Headers);
     define('AbortController', globalThis.AbortController);
     define('AbortSignal', globalThis.AbortSignal);
@@ -351,14 +376,7 @@ async function statusLabel(status: number, method: string, url: string, init: Re
     return String(status) + (direct.statusText ? ` ${direct.statusText}` : '');
 }
 
-const dom = new JSDOM(assets.served['/'], {
-    url: BASE || 'http://127.0.0.1:8000/',
-    contentType: 'text/html',
-    runScripts: 'outside-only',
-    pretendToBeVisual: true,
-    virtualConsole,
-});
-const { window } = dom;
+const window = createWindow();
 const requests = instrument(window);
 window.eval(assets.served['/playground.js']);
 
@@ -846,17 +864,11 @@ check('cleared url fact', text('fact-url'), '');
 check('cleared timing', text('response-timing'), '');
 
 // --- 17. a listing that fails leaves a usable, honest page, and a way back -------
-const brokenDom = new JSDOM(assets.served['/'], {
-    url: BASE || 'http://127.0.0.1:8000/',
-    contentType: 'text/html',
-    runScripts: 'outside-only',
-    pretendToBeVisual: true,
-    virtualConsole,
-});
-instrument(brokenDom.window, () => Promise.reject(new TypeError('Failed to fetch')));
-brokenDom.window.eval(assets.served['/playground.js']);
+const brokenWindow = createWindow();
+instrument(brokenWindow, () => Promise.reject(new TypeError('Failed to fetch')));
+brokenWindow.eval(assets.served['/playground.js']);
 await new Promise((resolve) => setTimeout(resolve, 150));
-const brokenDoc = brokenDom.window.document;
+const brokenDoc = brokenWindow.document;
 const brokenText = (id: string) => brokenDoc.getElementById(id).textContent;
 check('listing failure state', brokenText('endpoint-state'), 'Could not load the endpoint table: TypeError Failed to fetch');
 check('listing failure empties the rail', brokenDoc.querySelectorAll('#endpoint-list button').length, 0);
@@ -867,15 +879,15 @@ check('listing failure offers a retry', brokenDoc.getElementById('reload-endpoin
 // The precise reason has to survive a re-render: `renderList` runs on every search
 // keystroke, and the generic "nothing was reported" line used to win from there on.
 brokenDoc.getElementById('endpoint-search').value = 'nope';
-brokenDoc.getElementById('endpoint-search').dispatchEvent(new brokenDom.window.Event('input', { bubbles: true }));
+brokenDoc.getElementById('endpoint-search').dispatchEvent(new brokenWindow.Event('input', { bubbles: true }));
 check('a keystroke keeps the precise load error', brokenText('endpoint-state'), 'Could not load the endpoint table: TypeError Failed to fetch');
 check('the retry stays offered next to it', brokenDoc.getElementById('reload-endpoints').hidden, false);
 brokenDoc.getElementById('endpoint-search').value = '';
-brokenDoc.getElementById('endpoint-search').dispatchEvent(new brokenDom.window.Event('input', { bubbles: true }));
+brokenDoc.getElementById('endpoint-search').dispatchEvent(new brokenWindow.Event('input', { bubbles: true }));
 
 // The retry is the same one request, in place: no page reload, and the composer state
 // (the collapsed one here) is re-derived from the listing that now answers.
-const retried = instrument(brokenDom.window);
+const retried = instrument(brokenWindow);
 brokenDoc.getElementById('reload-endpoints').click();
 await waitFor('the retried rail', () => brokenDoc.querySelectorAll('#endpoint-list button').length === 23);
 check('the retry issued only the listing request', retried.length, 1);
@@ -885,9 +897,11 @@ check('the retry hid itself', brokenDoc.getElementById('reload-endpoints').hidde
 check('the retry reported the count', brokenText('endpoint-count'), '23 endpoints');
 check('the retry enabled the composer', brokenDoc.getElementById('send').disabled, false);
 check('the retry pre-loaded the first entry', brokenText('composer-target'), 'ANY /v1/harness');
-brokenDom.window.close();
+collectConsoleErrors(brokenWindow);
+await brokenWindow.happyDOM.close();
 
 // --- 18. the page's own safety rules -------------------------------------------
+collectConsoleErrors(window);
 check('no script errors while driving the page', consoleErrors.join('\n'), '');
 check('the served document has no inline event handler', /on(click|error|load|mouse\w+|submit)=/.test(assets.served['/']), false);
 check('the served document has no inline style attribute', /\sstyle=/.test(assets.served['/']), false);
@@ -895,7 +909,7 @@ check('the script never writes markup', /\binnerHTML\b|\bouterHTML\b|document\.w
 check('the script fetches no second origin', /(^|[^"'])https?:\/\//.test(assets.served['/playground.js']), false);
 check('the script never uses eval', /\beval\s*\(/.test(assets.served['/playground.js']), false);
 
-window.close();
+await window.happyDOM.close();
 
 console.log(`\n${results.length - failures}/${results.length} checks passed (${BASE ? `live ${BASE}` : 'hermetic fixtures'})`);
 if (failures) {

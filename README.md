@@ -44,7 +44,7 @@ packages/typecrate/services/
   tests/server_http.rs      # real-TCP HTTP tests of the exact library router
   scripts/discover-services.ts # pre-step: tree-shape snapshot -> Temp/ watched file
   scripts/sync-provider-vault.ts # pre-step: re-export both vault artifacts (provider + comfy spawner registry)
-  scripts/check-playground.ts  # optional jsdom check of the embedded browser surface
+  scripts/check-playground.ts  # optional happy-dom check of the embedded browser surface
 ```
 
 The one artifact outside the package is the discovery snapshot,
@@ -1130,7 +1130,7 @@ files compile into this crate.
 | `discover` | `vite-node scripts/discover-services.ts` | native: rewrites the watched discovery snapshot (`--force`, `--print`) || `build` | `vite-node scripts/discover-services.ts && cargo build --release --locked` | native: rlib + the server executable |
 | `start`, `run-native` | `vite-node scripts/discover-services.ts && vite-node scripts/sync-provider-vault.ts && cargo run --bin typecrate-services-server --locked --` | native: re-syncs both vault artifacts, then boots; forwards everything after `npm … --` |
 | `check` | `vite-node scripts/discover-services.ts && cargo check --workspace --all-targets --locked` | native |
-| `check:ui` | `vite-node scripts/check-playground.ts` | **optional**, JS: drives the embedded page in jsdom (the workspace root's copy; `--base <origin>` runs the same suite against a live server). Not part of `verify`, which stays JS-free |
+| `check:ui` | `vite-node scripts/check-playground.ts` | **optional**, JS: drives the embedded page in happy-dom (the workspace root's copy; `--base <origin>` runs the same suite against a live server). Not part of `verify`, which stays JS-free |
 | `test` | `vite-node scripts/discover-services.ts && cargo test --workspace --locked` | native: unit + discovery + real-socket HTTP |
 | `test:scripts` | `vitest run scripts` | **JS**: the colocated scripts suite (`scripts/*.test.ts`, the vault pre-step's decision logic). `test` stays cargo — what turbo and CI reach — so this verb is the only way these tests run; like `check:ui`, it sits outside `verify` |
 | `lint` | `cargo clippy --workspace --all-targets --locked` | what root `turbo run test` executes; must not deny warnings |
