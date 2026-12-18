@@ -42,8 +42,9 @@
 //! listener while a router is built per listener: `app()` is `app_for(None, ..)` (the default
 //! listener, unported groups only) and `app_for(Some(N), ..)` serves the groups that declare port
 //! N. The `health` sample is therefore listed TWICE - the same API path, once unported and once on
-//! 8010 - which is why the listing below is twenty-three rows rather than twenty-two, and the four
-//! provider rows carry `8800`: eighteen unported rows plus one `8010` row plus four `8800` rows. The
+//! 8010 - which is why the listing below is twenty-nine rows rather than twenty-eight, and the five
+//! provider rows carry `8800`: eighteen unported rows, five Comfy rows, one `8010` row and five
+//! `8800` rows. The
 //! port semantics are pinned by the three tests at the end of this file: the ported row carries a
 //! literal `"port": 8010` key, the 8010 listener answers the ported mount and 404s the unported
 //! ones, and `declared_ports()` reports both declared groups without a router being started.
@@ -2096,7 +2097,7 @@ fn route_table() -> JsonValue {
         },
         // The provider bridge, registered SECOND (its route file sorts between the harness and this
         // package's `examples/` trees) and in the order that file's `crate::service_routes!` block
-        // declares them. All four groups carry `, port: 8800`, so all four rows carry the key - the
+        // declares them. All five groups carry `, port: 8800`, so all five rows carry the key - the
         // provider mount has no unported twin, unlike `health`. `ANY` here is the provider handler's
         // own verb gate, not a wire verb: the TypeScript route objects are verb-KEYED maps, and a
         // verb the map lacks is the gateway's `400 {"error":"handler not found"}` rather than a 405
@@ -2123,6 +2124,12 @@ fn route_table() -> JsonValue {
             "method": "ANY",
             "path": "/providers/private/v1/stats",
             "summary": "Report provider token stats, or reset one model's stats",
+            "port": 8800,
+        },
+        {
+            "method": "ANY",
+            "path": "/providers/private/v1/monitor",
+            "summary": "Stream the latest captured request/response pairs",
             "port": 8800,
         },
         {
@@ -2374,7 +2381,7 @@ const PROVIDER_PORT: u16 = 8800;
 /// `EndpointMeta`'s declaration order, so `port` is last, and `Json` writes compact JSON (no
 /// spaces). Pinned as bytes because `serde_json::Value` cannot express key order (see
 /// [`listing_entries`]), and "an unported row never grew a `\"port\": null`" is a claim about the
-/// published bytes, not about a parsed map. Four more rows carry a port - the four `8800` provider
+/// published bytes, not about a parsed map. Five more rows carry a port - the five `8800` provider
 /// rows - and the `matches(..).count() == 1` assertion below is what keeps THIS byte string pinned to
 /// the single row it describes rather than to a substring of another row.
 const PORTED_ROW_BYTES: &str = concat!(
@@ -2571,14 +2578,14 @@ async fn routes_metadata_lists_exactly_the_generated_endpoints() {
     );
     assert_eq!(
         entries.len(),
-        28,
-        "the listing did not report the five Comfy rows, the three harness rows, the four provider \
-         rows, the fifteen sample endpoints and the ten ported rows: {raw}"
+        29,
+        "the listing did not report the five Comfy rows, the three harness rows, the five provider \
+         rows, the fifteen sample endpoints and the eleven ported rows: {raw}"
     );
 
     // The port half of the shape, asserted as an exact list rather than a filter that merely
-    // "finds" a ported row: exactly TEN rows carry `port` - the five Comfy rows in listing order,
-    // then the four `8800` provider rows, then the second `GET /v1/services/health` declaration
+    // "finds" a ported row: exactly ELEVEN rows carry `port` - the five Comfy rows in listing order,
+    // then the five `8800` provider rows, then the second `GET /v1/services/health` declaration
     // on `8010`. Every other row must have no `port` key at all, which is what
     // `skip_serializing_if` is for - a `"port": null` on an unported row would be a wire-format
     // change hiding behind this test's `body` comparison.
@@ -2602,6 +2609,7 @@ async fn routes_metadata_lists_exactly_the_generated_endpoints() {
             ("ANY", "/providers/private/v1/responses", PROVIDER_PORT),
             ("ANY", "/providers/private/v1/models", PROVIDER_PORT),
             ("ANY", "/providers/private/v1/stats", PROVIDER_PORT),
+            ("ANY", "/providers/private/v1/monitor", PROVIDER_PORT),
             ("GET", "/v1/services/health", PORTED_HEALTH_PORT),
         ],
         "the listing does not carry exactly the declared port rows: {raw}"
@@ -2831,10 +2839,10 @@ fn dispatch_on_port(
     }
 }
 
-/// The twenty-eight rows of `route_table`, in that order, each with its contract answer and the
+/// The twenty-nine rows of `route_table`, in that order, each with its contract answer and the
 /// listener it is served on.
 ///
-/// The twelve `ANY` rows come first, and they are dispatched with the LITERAL method the listing
+/// The thirteen `ANY` rows come first, and they are dispatched with the LITERAL method the listing
 /// advertises: `axum::routing::any` matches every verb, so an `ANY` request really does reach the
 /// handler, and the answer is the handler's OWN contract response for a verb it does not declare.
 /// The five Comfy rows are a dispatcher mount: `/v1/comfy` and the three `/v1/comfy/{*rest}` rows
@@ -2844,22 +2852,22 @@ fn dispatch_on_port(
 /// know); those sentences are what make this a precedence proof as well as a dispatch proof, because
 /// the two harness mounts answer the SAME wrong verb with two DIFFERENT messages, so a router that
 /// handed `/v1/harness/stream` to the catch-all would fail here instead of quietly passing. The
-/// four provider rows get the gateway's verb-miss answer, `400 {"error":"handler not found"}`: the
+/// five provider rows get the gateway's verb-miss answer, `400 {"error":"handler not found"}`: the
 /// TypeScript route objects are verb-KEYED maps, and `typecrate_provider::serve` reproduces that
 /// refusal as gate (1) of every handler — BEFORE the readiness gate — so the answer is the same
 /// whether or not this machine has a vault artifact, which is what makes one body pinnable for all
-/// four rows (`packages/typecrate/provider/tests/routes.rs`,
+/// five rows (`packages/typecrate/provider/tests/routes.rs`,
 /// `the_advertised_any_verb_is_refused_before_readiness_on_every_route`, proves the same bytes against
 /// a ready AND an unready state).
 ///
-/// The five Comfy rows are dispatched against their own 9000/9300/9350 listeners; rows 12-15 are
+/// The five Comfy rows are dispatched against their own 9000/9300/9350 listeners; rows 12-16 are
 /// the provider mount on 8800, and the ported `health` row is on 8010. The `health` answer happens
 /// to be the same body its unported twin answers on the default listener - the same handler, and a
 /// port is not part of the URL - which is exactly the point: two listeners, one API path, neither
 /// declaration overriding the other. The provider rows have no unported twin, so their 8800 answer
 /// is the only answer those paths have anywhere. The isolation half (what a port listener does NOT
 /// serve) is pinned by the dedicated port tests below.
-fn dispatch_plan() -> [Dispatch; 28] {
+fn dispatch_plan() -> [Dispatch; 29] {
     let pets = pets();
     let locations = locations();
     [
@@ -2975,6 +2983,15 @@ fn dispatch_plan() -> [Dispatch; 28] {
             PROVIDER_PORT,
             "ANY",
             "/providers/private/v1/stats",
+            None,
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"handler not found"}"#,
+            None,
+        ),
+        dispatch_on_port(
+            PROVIDER_PORT,
+            "ANY",
+            "/providers/private/v1/monitor",
             None,
             reqwest::StatusCode::BAD_REQUEST,
             r#"{"error":"handler not found"}"#,
@@ -3187,7 +3204,7 @@ async fn every_listed_endpoint_is_the_method_the_socket_dispatches() {
         let listener = match row.port {
             None => &server,
             Some(PORTED_HEALTH_PORT) => &isolated,
-            // The provider mount's own listener: without this arm every one of the four provider
+            // The provider mount's own listener: without this arm every one of the five provider
             // plan rows would hit the panic below instead of being dispatched.
             Some(PROVIDER_PORT) => &provider,
             // The three Comfy listeners. Each is a real `app_for` router, so the bridge is

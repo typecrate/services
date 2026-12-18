@@ -1063,7 +1063,7 @@ mod tests {
 
     /// The ports the tree declares (in ascending order, the order `declared_ports()`
     /// promises): 8010 is the `examples/endpoints/health/health-route.rs` group, 8800 is
-    /// the four `/providers/private/v1` groups of the foreign route file
+    /// the five `/providers/private/v1` groups of the foreign route file
     /// `packages/typecrate/provider/endpoint/provider/provider-route.rs`, and 9000/9300/9350
     /// are the three listener groups of the foreign route file
     /// `packages/typecrate/comfy/endpoint/comfy/comfy-route.rs`.
@@ -1157,7 +1157,7 @@ mod tests {
     fn declared_ports_is_exactly_the_set_of_ports_the_route_tree_declares() {
         // Today's tree declares exactly five ports: the three Comfy listener groups (9000 is
         // the gateway plus the preferences row, 9300 the cloud worker, 9350 the workflows
-        // collection worker), the `port: 8010` health group, and the four `port: 8800`
+        // collection worker), the `port: 8010` health group, and the five `port: 8800`
         // provider groups. Adding or removing a `, port:` group is therefore an explicit edit
         // here, not a silent drift. Ascending, because that is the order `declared_ports()`
         // promises the bin binds.
@@ -1175,7 +1175,7 @@ mod tests {
         let rows = crate::route_metadata();
         assert_eq!(declared_ports(), ports_from_metadata(&rows));
         // Exactly three rows declare the Comfy gateway, one the cloud worker, one the workflows
-        // worker, one 8010 and four 8800; every other row belongs to the default listener, so
+        // worker, one 8010 and five 8800; every other row belongs to the default listener, so
         // nothing is served on a listener `declared_ports()` did not report.
         assert_eq!(
             rows.iter()
@@ -1205,11 +1205,11 @@ mod tests {
             rows.iter()
                 .filter(|row| row.port == Some(PROVIDER_PORT))
                 .count(),
-            4
+            5
         );
         assert_eq!(
             rows.iter().filter(|row| row.port.is_none()).count(),
-            rows.len() - 10
+            rows.len() - 11
         );
     }
 
