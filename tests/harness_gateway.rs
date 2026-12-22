@@ -611,24 +611,27 @@ async fn health_the_empty_page_a_created_session_and_the_catalogue_reads_answer_
     assert_eq!(listed.body["items"][0]["id"], json!(id));
 
     // The write is also what makes the harness create its own folder BELOW the configured root:
-    // `<root>/harness/state.json` (`persistence::HARNESS_DATABASE_DIR`), i.e. the data landed on
-    // the path the gateway's `AppState` carries, not on the harness package's own root.
+    // `<root>/harness/index.json` (`persistence::HARNESS_DATABASE_DIR` + `HARNESS_INDEX_FILE` -
+    // the v2 shard layout writes the index header and the session shards, and never the v1
+    // single-file `state.json`), i.e. the data landed on the path the gateway's `AppState`
+    // carries, not on the harness package's own root.
     assert_eq!(
         root.entries(),
         vec!["harness".to_owned()],
         "the first writer creates its folder below the root, and nothing else"
     );
     assert!(
-        root.path().join("harness").join("state.json").is_file(),
+        root.path().join("harness").join("index.json").is_file(),
         "the durable document is below the root the state carries"
     );
 
-    // The tool catalogue: the shipped registry's 41 LISTED rows - 45 rows exist in
-    // `tools/catalogue.rs` (`catalogue::ENTRIES: [Entry; 45]`), and the four the manifest marks
-    // `listed: false` (`catalogue::UNLISTED`) are withheld from the server listing, so they must
-    // not appear here. The figure is the one the harness crate pins for its OWN listener
-    // (`../harness/tests/http_host.rs:1951-1957`, "45 generated rows minus the four `listed:
-    // false`"), because this gateway serves that crate's catalogue rather than a copy of it - so a
+    // The tool catalogue: the shipped registry's 41 LISTED rows - 46 rows exist in
+    // `tools/catalogue.rs` (`catalogue::ENTRIES: [Entry; 46]`), and the five the manifest marks
+    // `listed: false` (`catalogue::UNLISTED: [&str; 5]`) are withheld from the server listing, so
+    // they must not appear here. The figure is the one the harness crate pins for its OWN listener
+    // (`../harness/tests/http_host.rs:1973-1979`, "46 generated rows minus the five `listed:
+    // false` rows this table carries"), because this gateway serves that crate's catalogue rather
+    // than a copy of it - so a
     // catalogue row added or renamed on the harness side moves this number too (the R2 re-sync
     // added the nine listed rows on top of the previous 32, which is what took 32 to 41; before
     // that, harness `c25647c` added the listed `records` row, taking 31 to 32).
