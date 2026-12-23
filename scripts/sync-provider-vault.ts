@@ -21,19 +21,26 @@
 //     truth, so a fresh checkout cannot silently serve a missing or wrong-base page".
 //     That is exactly this gap, one layer down.
 //
-// WHAT it runs: `config/vault/scripts/export-vault.ts` for BOTH consumer scopes the
+// WHAT it runs: `config/vault/scripts/export-vault.ts` for the THREE consumer scopes the
 // services process serves:
 //   * `agentic-provider`  → `generated/agentic-provider.json` (the compiled-in provider);
 //   * `comfy-dashboard`   → `generated/comfy-dashboard.json` (the embedded Comfy bridge,
-//     `packages/typecrate/comfy/src/config.rs:64-67` `DEFAULT_VAULT_ARTIFACT`).
+//     `packages/typecrate/comfy/src/config.rs:64-67` `DEFAULT_VAULT_ARTIFACT`);
+//   * `services-exa`      → `generated/services-exa.json` (the harness bridge's Exa/search
+//     key — `packages/typecrate/harness` sources it SOLELY from this artifact, never from
+//     env; the scope is declared at `config/vault/src/vault/consumers.ts:72-73`).
 // The provider command is the same one the Rust side prints in every refusal
 // (`serve.rs:200-201` `REGENERATION_COMMAND`, reproduced verbatim below as the exported
 // `REGENERATION_COMMAND`, with the scope itself pinned as `VAULT_CONSUMER`); the Comfy
-// scope is the command that crate's own refusal prints (`src/config.rs:55-56`).
+// scope is the command that crate's own refusal prints (`src/config.rs:55-56`); the exa
+// scope has no Rust refusal to quote — the harness reads the artifact directly.
 // The Comfy artifact used to be refreshed only by `@typecrate/comfy start`, so a
 // `yarn start-rust` process kept serving the spawner list of the LAST comfy export
 // (exactly how a retired `TheoXyZComfy` URL survived in `modal.ts`). Exporting it here
 // makes every start of the services host use the current `COMFY_CLOUD_SERVICE_ENDPOINTS`.
+// The exa scope follows the same reasoning one bridge over: the harness bridge runs in
+// THIS gateway process and vault Exa keys rotate often, so without this export a rotated
+// key would stay invisible until some other start happened to refresh the artifact.
 // Two flags are deliberately NOT passed:
 //   * `--check`  — on a fresh clone `generated/` does not exist, `--check` reports
 //     `missing` and exits 1 (export-vault.ts:452-456), so a start step must never use
@@ -100,6 +107,15 @@ export const REGENERATION_COMMAND = 'yarn workspace @config/vault export -- --co
 export const COMFY_VAULT_CONSUMER = 'comfy-dashboard';
 /** The command the Comfy crate's refusal prints (`src/config.rs:55-56`). */
 export const COMFY_REGENERATION_COMMAND = 'yarn workspace @config/vault export -- --consumer comfy-dashboard';
+/**
+ * The harness bridge's Exa/search-key scope. `config/vault/src/vault/consumers.ts:72-73`
+ * pins the id to the `exa` vendor, and `packages/typecrate/harness` sources its key SOLELY
+ * from `generated/services-exa.json` — never from env — so the gateway's start verbs must
+ * export it before cargo like the other two scopes (the vault rotates those keys often).
+ */
+export const SERVICES_EXA_VAULT_CONSUMER = 'services-exa';
+/** The regeneration command for that scope — the same exporter verb, scope pinned. */
+export const SERVICES_EXA_REGENERATION_COMMAND = 'yarn workspace @config/vault export -- --consumer services-exa';
 
 /** One derived artifact + the command that regenerates it. */
 export type VaultTarget = {
@@ -114,11 +130,13 @@ const PROVIDER_TARGET: VaultTarget = {
 
 /**
  * Every vault scope the services process reads. Order matters only for the log lines:
- * the provider artifact is exported first, then the Comfy spawner registry.
+ * the provider artifact is exported first, then the Comfy spawner registry, then the
+ * harness Exa artifact (the third target is appended — the first two keep their positions).
  */
 export const SERVICE_VAULT_TARGETS: readonly VaultTarget[] = Object.freeze([
     PROVIDER_TARGET,
-    { consumer: COMFY_VAULT_CONSUMER, regenerationCommand: COMFY_REGENERATION_COMMAND }
+    { consumer: COMFY_VAULT_CONSUMER, regenerationCommand: COMFY_REGENERATION_COMMAND },
+    { consumer: SERVICES_EXA_VAULT_CONSUMER, regenerationCommand: SERVICES_EXA_REGENERATION_COMMAND }
 ]);
 /**
  * `DEFAULT_ROOT_ANCESTOR_STEPS`, same as `discover-services.ts:61`: this package sits
@@ -426,7 +444,7 @@ export const syncVaults = (repoRoot: string, targets: readonly VaultTarget[], de
 /** The provider-only step (the historical single-artifact contract, kept for callers). */
 export const syncProviderVault = (repoRoot: string, deps: SyncDeps = createDefaultDeps()): number => syncVaults(repoRoot, [PROVIDER_TARGET], deps);
 
-/** Every artifact the services host reads: the provider vault and the Comfy spawner registry. */
+/** Every artifact the services host reads: the provider vault, the Comfy spawner registry, and the harness Exa key artifact. */
 export const syncServiceVaults = (repoRoot: string, deps: SyncDeps = createDefaultDeps()): number => syncVaults(repoRoot, SERVICE_VAULT_TARGETS, deps);
 
 /**

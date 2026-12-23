@@ -31,6 +31,9 @@
 //    · sync       — absent vault → one line, exit 0, NOTHING spawned (a cargo-only
 //                    checkout of the embedded repo must be unaffected); present vault +
 //                    failed export → exit 1, so the `&&` chain never reaches cargo;
+//                    the services scope set is the THREE exported artifacts in order
+//                    (provider, comfy, exa — the exa target is appended last) and a
+//                    failed THIRD export still fails closed naming ITS command;
 //    · quietness   — a SUCCESSFUL run relays NOTHING of the child's stderr (stdout is
 //                    piped, and `start-rust` must stay a one-line-per-start affair);
 //    · package.json — the wiring contract, asserted as CONTRACT rather than whole-string
@@ -61,6 +64,9 @@ import {
     syncProviderVault,
     syncServiceVaults,
     COMFY_VAULT_CONSUMER,
+    SERVICE_VAULT_TARGETS,
+    SERVICES_EXA_REGENERATION_COMMAND,
+    SERVICES_EXA_VAULT_CONSUMER,
     VAULT_CONSUMER,
     vaultExportScript,
     type ChildRun,
@@ -118,9 +124,10 @@ const makeDeps = (files: readonly string[], child: ChildRun = { code: 0, stdout:
     return { deps, log, error, runs };
 };
 
-/** The exact JSON the exporter prints as its LAST stdout line (measured output). */
-const summaryLine = (action: string, out: string, bytes: number): string =>
-    `{"consumer":"agentic-provider","publicOnly":false,"out":"${out}","action":"${action}","schemaVersion":1,"vendors":11,"slots":20,"secretSlots":9,"entries":42,"bytes":${bytes},"diskBytes":${action === 'written' ? 'null' : bytes}}`;
+/** The exact JSON the exporter prints as its LAST stdout line (measured output shape;
+ *  `consumer` travels with the scope, so each stub reports the scope it stands for). */
+const summaryLine = (action: string, out: string, bytes: number, consumer: string = 'agentic-provider'): string =>
+    `{"consumer":"${consumer}","publicOnly":false,"out":"${out}","action":"${action}","schemaVersion":1,"vendors":11,"slots":20,"secretSlots":9,"entries":42,"bytes":${bytes},"diskBytes":${action === 'written' ? 'null' : bytes}}`;
 
 // The message wording, spelled out here (never rebuilt from the module's own helpers)
 // so a reworded line has to be a deliberate edit to this file. `skipLineFor` restates
@@ -128,6 +135,7 @@ const summaryLine = (action: string, out: string, bytes: number): string =>
 // nothing, so every skip assertion below compares against THIS literal.
 const LOG = '[typecrate-services:vault]';
 const REGEN = '`yarn workspace @config/vault export -- --consumer agentic-provider`';
+const EXA_REGEN = '`yarn workspace @config/vault export -- --consumer services-exa`';
 const REFUSAL = `${LOG} ✗`;
 const skipLineFor = (root: string): string =>
     `${LOG} no config/vault toolchain under ${root} (${join(root, 'config', 'vault', 'package.json')} is absent) — standalone/cargo-only checkout: nothing to sync, cargo proceeds (the server prints ${REGEN} itself if the artifact is missing)`;
@@ -348,14 +356,9 @@ describe('syncProviderVault — the branch contract of the wired pre-step', () =
 });
 
 describe('syncServiceVaults — every artifact the services host reads', () => {
-    it('exports agentic-provider then comfy-dashboard, one success line per artifact', () => {
-        const root = freshRoot('service-both');
-        const provider = resolveVaultPaths(root);
-        const comfy = resolveVaultPaths(root, COMFY_VAULT_CONSUMER);
-        const children: ChildRun[] = [
-            { code: 0, stdout: `${summaryLine('unchanged', provider.artifact, 14779)}\n`, stderr: '' },
-            { code: 0, stdout: `${summaryLine('written', comfy.artifact, 1090)}\n`, stderr: '' }
-        ];
+    /** Deps over a fixed child sequence for the multi-target run: every call is recorded,
+     *  and the Nth call gets the Nth scripted answer, so ORDER is asserted by position. */
+    const serviceDeps = (root: string, children: ChildRun[]) => {
         const runs: Array<{ command: string; args: readonly string[]; options: RunOptions }> = [];
         const log: string[] = [];
         const error: string[] = [];
@@ -368,18 +371,68 @@ describe('syncServiceVaults — every artifact the services host reads', () => {
             log: (line) => log.push(line),
             error: (line) => error.push(line)
         };
+        return { deps, runs, log, error };
+    };
 
+    it('exports agentic-provider then comfy-dashboard then services-exa, one success line per artifact', () => {
+        const root = freshRoot('service-all-three');
+        const provider = resolveVaultPaths(root);
+        const comfy = resolveVaultPaths(root, COMFY_VAULT_CONSUMER);
+        const exa = resolveVaultPaths(root, SERVICES_EXA_VAULT_CONSUMER);
+        const probe = serviceDeps(root, [
+            { code: 0, stdout: `${summaryLine('unchanged', provider.artifact, 14779)}\n`, stderr: '' },
+            { code: 0, stdout: `${summaryLine('written', comfy.artifact, 1090, COMFY_VAULT_CONSUMER)}\n`, stderr: '' },
+            { code: 0, stdout: `${summaryLine('written', exa.artifact, 611, SERVICES_EXA_VAULT_CONSUMER)}\n`, stderr: '' }
+        ]);
+
+        // The new scope is pinned against the vault declaration
+        // (`config/vault/src/vault/consumers.ts:72-73`), and the target list is the export
+        // order itself: provider and comfy keep their positions, exa is appended last.
         expect(COMFY_VAULT_CONSUMER).toBe('comfy-dashboard');
-        expect(syncServiceVaults(root, deps)).toBe(0);
-        expect(runs.map((run) => run.args.slice(2))).toEqual([
+        expect(SERVICES_EXA_VAULT_CONSUMER).toBe('services-exa');
+        expect(SERVICES_EXA_REGENERATION_COMMAND).toBe('yarn workspace @config/vault export -- --consumer services-exa');
+        expect(SERVICE_VAULT_TARGETS.map((target) => target.consumer)).toEqual(['agentic-provider', 'comfy-dashboard', 'services-exa']);
+
+        expect(syncServiceVaults(root, probe.deps)).toBe(0);
+        // Exact exporter arguments per target, in order: the whole `--consumer` contract.
+        expect(probe.runs.map((run) => run.args.slice(2))).toEqual([
             ['--consumer', 'agentic-provider'],
-            ['--consumer', 'comfy-dashboard']
+            ['--consumer', 'comfy-dashboard'],
+            ['--consumer', 'services-exa']
         ]);
-        expect(log).toEqual([
+        expect(probe.log).toEqual([
             `${LOG} artifact unchanged: ${provider.artifact} (14779 bytes) — the Rust process loads it once, on first use`,
-            `${LOG} artifact written: ${comfy.artifact} (1090 bytes) — the Rust process loads it once, on first use`
+            `${LOG} artifact written: ${comfy.artifact} (1090 bytes) — the Rust process loads it once, on first use`,
+            `${LOG} artifact written: ${exa.artifact} (611 bytes) — the Rust process loads it once, on first use`
         ]);
-        expect(error).toEqual([]);
+        expect(probe.error).toEqual([]);
+    });
+
+    it('a failed services-exa export still fails closed, naming ITS regeneration command', () => {
+        // The third target joins the same fail-closed chain: the first two exports succeed
+        // and are logged, the exa export exits 1, cargo never boots, and the refusal line
+        // carries the exa scope's command — not the provider's default.
+        const root = freshRoot('service-exa-failed');
+        const provider = resolveVaultPaths(root);
+        const comfy = resolveVaultPaths(root, COMFY_VAULT_CONSUMER);
+        const exa = resolveVaultPaths(root, SERVICES_EXA_VAULT_CONSUMER);
+        const probe = serviceDeps(root, [
+            { code: 0, stdout: `${summaryLine('unchanged', provider.artifact, 14779)}\n`, stderr: '' },
+            { code: 0, stdout: `${summaryLine('unchanged', comfy.artifact, 1090, COMFY_VAULT_CONSUMER)}\n`, stderr: '' },
+            { code: 1, stdout: `${summaryLine('drift', exa.artifact, 611, SERVICES_EXA_VAULT_CONSUMER)}\n`, stderr: '[config-vault:export] ✗ exa scope boom\n' }
+        ]);
+
+        expect(syncServiceVaults(root, probe.deps)).toBe(1);
+        expect(probe.runs.map((run) => run.args.slice(2))).toEqual([
+            ['--consumer', 'agentic-provider'],
+            ['--consumer', 'comfy-dashboard'],
+            ['--consumer', 'services-exa']
+        ]);
+        expect(probe.log).toEqual([
+            `${LOG} artifact unchanged: ${provider.artifact} (14779 bytes) — the Rust process loads it once, on first use`,
+            `${LOG} artifact unchanged: ${comfy.artifact} (1090 bytes) — the Rust process loads it once, on first use`
+        ]);
+        expect(probe.error).toEqual(['[config-vault:export] ✗ exa scope boom', `${REFUSAL} exporter exited 1 reporting action=drift — refusing to start cargo on a possibly stale artifact; regenerate with ${EXA_REGEN}`]);
     });
 });
 
