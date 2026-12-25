@@ -26,7 +26,7 @@
 //! * [`gateway`] is the transport's own layer, outside every route: the
 //!   cross-origin header set the TS host publishes on every response
 //!   (`packages/underload/service/src/server/start.ts:415-444`) - extended here with
-//!   `Access-Control-Expose-Headers: *` and a preflight that echoes the requested
+//!   `Access-Control-Expose-Headers: X-Harness-Epoch, X-Harness-Revision` and a preflight that echoes the requested
 //!   method/headers (including `authorization`) - and the `204` answer to a CORS
 //!   preflight. It is a layer rather than a route because a policy that every
 //!   response must carry cannot be attached to some of them - and because a
@@ -47,14 +47,14 @@ use std::path::{Component, Path, PathBuf};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
-use axum::extract::Request;
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::Method;
 use axum::http::header;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use typecrate_harness::runtime::RuntimeRoot;
 
 // The wire shape of the endpoint listing, and the browser tool that reads it.
 // `metadata` (sibling file) only defines the DTO; the entries themselves are
@@ -100,6 +100,21 @@ pub mod tls;
 // transport cap.
 // ---------------------------------------------------------------------------
 
+/// Chat's dedicated declared listener. REST, the Harness WebSocket and the `/v1/chat-assistant`
+/// facade share this port rather than opening another engine.
+pub const CHAT_SERVICE_PORT: u16 = typecrate_harness::listen::CHAT_DEFAULT_PORT;
+/// The child directory below the service root used only by the chat runtime.
+pub const CHAT_DATABASE_CHILD: &str = "chat";
+
+/// Selects the chat database root below a service's generic writable root.
+///
+/// The Harness store adds its own `harness/` namespace, so the final chat document is
+/// `<variables.root>/chat/harness/` while the generic runtime remains at `<variables.root>/harness/`.
+#[must_use]
+pub fn chat_database_root(database_root: &Path) -> PathBuf {
+    normalize_lexically(&database_root.join(CHAT_DATABASE_CHILD))
+}
+
 /// Shared state for every route. Cloneable by design: axum clones it per request
 /// handle, so it must stay a cheap handle (paths/`Arc`s), never a workspace full of
 /// data.
@@ -114,17 +129,71 @@ pub mod tls;
 pub struct AppState {
     /// Root directory below which endpoints keep their own folders.
     pub database_root: PathBuf,
+    /// Generic Harness root. A blank service root is memory-only rather than a durable default.
+    harness_root: RuntimeRoot,
+    /// Independent chat root, normally `<database_root>/chat` for durable mode.
+    chat_root: RuntimeRoot,
 }
 
 impl AppState {
     /// Construction from anything path-shaped (`&str`, `String`, `&Path`, `PathBuf`),
     /// which is what both the bin (CLI/env string) and tests (repo scratch path)
-    /// hand in.
+    /// hand in. Blank roots create two independent memory identities: generic Harness never
+    /// shares the chat runtime, and neither one falls back to the durable default.
     #[must_use]
     pub fn new(database_root: impl Into<PathBuf>) -> Self {
+        let database_root = database_root.into();
+        let blank = database_root.as_os_str().is_empty()
+            || database_root.as_os_str().to_string_lossy().trim().is_empty();
+        let harness_root = if blank {
+            RuntimeRoot::memory()
+        } else {
+            RuntimeRoot::Durable(database_root.clone())
+        };
+        let chat_root = if blank {
+            RuntimeRoot::memory()
+        } else {
+            RuntimeRoot::Durable(crate::server::chat_database_root(&database_root))
+        };
+
         Self {
-            database_root: database_root.into(),
+            database_root,
+            harness_root,
+            chat_root,
         }
+    }
+
+    /// Overrides the generic Harness root, primarily for embedders that explicitly choose memory.
+    #[must_use]
+    pub fn with_harness_root(mut self, root: RuntimeRoot) -> Self {
+        self.harness_root = root;
+        self
+    }
+
+    /// Overrides the isolated chat root. `RuntimeRoot::memory()` gives this chat server its own
+    /// identity; a durable root keeps the caller's exact path.
+    #[must_use]
+    pub fn with_chat_root(mut self, root: RuntimeRoot) -> Self {
+        self.chat_root = root;
+        self
+    }
+
+    /// The generic Harness runtime root used by the unported `/v1/harness` routes.
+    #[must_use]
+    pub fn harness_runtime_root(&self) -> RuntimeRoot {
+        self.harness_root.clone()
+    }
+
+    /// The isolated chat runtime root used by port 5182 and its facade.
+    #[must_use]
+    pub fn chat_runtime_root(&self) -> RuntimeRoot {
+        self.chat_root.clone()
+    }
+
+    /// The isolated chat root's naming hint for compatibility with path-based embedders.
+    #[must_use]
+    pub fn chat_database_root(&self) -> PathBuf {
+        self.chat_root.path().to_path_buf()
     }
 }
 
@@ -334,7 +403,7 @@ async fn route_metadata_listing() -> Response {
 //
 // What this crate adds to the TS header set (still additive to the same wildcard policy):
 //
-//   * `Access-Control-Expose-Headers: *`, so every response header of a non-credentialed
+//   * `Access-Control-Expose-Headers: X-Harness-Epoch, X-Harness-Revision`, so every response header of a non-credentialed
 //     request is readable from a cross-origin page. Without it a browser can read only the
 //     CORS-safelisted response headers, which would hide an endpoint's `location`/`allow` and
 //     every custom header a Comfy/provider route returns.
@@ -381,9 +450,9 @@ async fn route_metadata_listing() -> Response {
 const PRIVATE_NETWORK_ALLOW_HEADER: HeaderName =
     HeaderName::from_static("access-control-allow-private-network");
 
-/// The value the `Access-Control-Allow-*`/`Access-Control-Expose-Headers` headers carry: this
-/// host answers every origin, every verb and every header, exactly as the TS gateway does
-/// (`allowMethods: ['*']`, `allowHeaders: ['*']`).
+/// The value the `Access-Control-Allow-*` headers carry: this host answers every origin, every verb
+/// and every header, exactly as the TS gateway does (`allowMethods: ['*']`, `allowHeaders: ['*']`).
+/// Epoch/revision exposure is deliberately separate and explicit.
 const GATEWAY_ALLOW_ALL: &str = "*";
 
 /// `Authorization` is the one request header Fetch's wildcard explicitly does not cover:
@@ -396,7 +465,7 @@ const AUTHORIZATION_HEADER_NAME: &str = "authorization";
 /// for them so the advertised policy is the transport's, not one endpoint can quietly narrow.
 ///
 /// Five headers: the TS host's `Allow-Origin`, `Allow-Methods`, `Allow-Headers` and
-/// `Allow-Private-Network`, plus `Expose-Headers: *` so a cross-origin page can read every
+/// `Allow-Private-Network`, plus `Expose-Headers: X-Harness-Epoch, X-Harness-Revision` so a cross-origin page can read every
 /// response header of this non-credentialed surface. `Allow-Credentials` is removed rather than
 /// left to a handler: a `*` origin and credentials cannot be combined by Fetch, and this host
 /// has no authentication that credentials would protect.
@@ -417,7 +486,7 @@ fn with_gateway_headers(mut response: Response) -> Response {
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static(GATEWAY_ALLOW_ALL),
+        HeaderValue::from_static(typecrate_harness::server::HARNESS_EXPOSE_HEADERS),
     );
     // The PNA answer is `true` (not an echo): a client that did not ask for it ignores the
     // header, and a client that did must not have to re-negotiate after a redirect.
@@ -555,7 +624,20 @@ fn is_cors_preflight(request: &Request) -> bool {
 ///
 /// `Next`'s default body/state parameters are the right ones here precisely because this layer
 /// sits AFTER `.with_state`, so it never has to name `AppState` (the harness route files do).
-async fn gateway(request: Request, next: Next) -> Response {
+/// The chat-listener flag is middleware-local state: only the dedicated chat listener gives the
+/// `/v1/chat-assistant` namespace its fixed TypeScript-compatible preflight policy. Generic
+/// listeners and generic Harness paths keep the gateway's requested-method/header echo.
+async fn gateway(State(chat_listener): State<bool>, request: Request, next: Next) -> Response {
+    if chat_listener
+        && typecrate_harness::chat_assistant::is_chat_assistant_path(request.uri().path())
+        && typecrate_harness::chat_assistant::is_cors_preflight(&request)
+    {
+        // The facade handles every OPTIONS in its namespace, even when the request has no
+        // Access-Control-Request-Method. Returning here also prevents the outer gateway decorator
+        // from overwriting its fixed methods and exact requested-header echo with wildcards.
+        return typecrate_harness::chat_assistant::answer_cors_preflight(request.headers());
+    }
+
     if is_cors_preflight(&request) {
         // Body-less by definition (`204` means "no body", and the CORS answer is the whole
         // response), so no media type is claimed and no body is drained.
@@ -563,6 +645,17 @@ async fn gateway(request: Request, next: Next) -> Response {
     }
 
     with_gateway_headers(next.run(request).await)
+}
+
+/// Injects the listener-scoped facade mount into each chat request's extensions. The mount is
+/// constructed once per router and carries no runtime, so early health remains store-independent.
+async fn inject_facade_mount(
+    State(mount): State<typecrate_harness::chat_assistant::ChatAssistantMount>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    request.extensions_mut().insert(mount);
+    next.run(request).await
 }
 
 /// The whole HTTP surface of ONE listener: generated routes + the unlimited body-admission
@@ -627,6 +720,20 @@ async fn gateway(request: Request, next: Next) -> Response {
 /// (axum-0.8.9 `src/routing/router.rs`), and repeating it is
 /// `clippy::double_must_use`, which `npm run lint:strict` denies.
 pub fn app_for(port: Option<u16>, state: AppState) -> Router {
+    // Direct router construction has no socket to read. The declared port is the fallback; callers
+    // serving an ephemeral or otherwise rewritten listener use `app_for_bound` for actual identity.
+    app_for_bound(port, state, port.unwrap_or(CHAT_SERVICE_PORT))
+}
+
+/// Builds one listener router with the ACTUAL bound port used by chat-assistant health.
+///
+/// `port` still selects the generated route groups. `bound_port` is read back from the bound socket
+/// by the executable/test host, so `--port 0` and ephemeral test listeners never report the sentinel.
+pub fn app_for_bound(port: Option<u16>, state: AppState, bound_port: u16) -> Router {
+    app_for_impl(port, state, bound_port)
+}
+
+fn app_for_impl(port: Option<u16>, state: AppState, bound_port: u16) -> Router {
     // The generated chain is the ONLY source of API routes, and it filters per group
     // against the listener being built (`src/server/metadata.rs`), so an extra-port
     // router here holds just the groups that declared it.
@@ -648,7 +755,25 @@ pub fn app_for(port: Option<u16>, state: AppState) -> Router {
     // Unlimited body admission for EVERY listener, default or declared. `disable()` also
     // turns off axum's own 2 MiB default, so an extractor cannot silently inherit a cap
     // when the transport claims there is none. See the "Body admission policy" block above.
+    // Build the facade mount before moving `state`; it carries only the child root and the
+    // actual socket port and never opens the runtime itself.
+    let facade_mount = if port == Some(CHAT_SERVICE_PORT) {
+        Some(typecrate_harness::chat_assistant::ChatAssistantMount::new(
+            state.chat_runtime_root(),
+            bound_port,
+        ))
+    } else {
+        None
+    };
     let router = router.layer(DefaultBodyLimit::disable()).with_state(state);
+    let router = if let Some(mount) = facade_mount {
+        router.layer(middleware::from_fn_with_state(
+            mount,
+            inject_facade_mount,
+        ))
+    } else {
+        router
+    };
 
     // The per-request line (`src/server/request_log.rs`) rides on the MATCHED routes of THIS
     // listener, and `route_layer` is the axum mechanism that means exactly that:
@@ -686,7 +811,13 @@ pub fn app_for(port: Option<u16>, state: AppState) -> Router {
         // Outermost, so a preflight is answered before the router is consulted AND
         // every response - including a `101` upgrade and a bare 404 - carries the
         // same five cross-origin headers.
-        .layer(middleware::from_fn(gateway))
+        // Only port 5182 mounts the public facade. The flag is independent of AppState, which
+        // was already erased by the route/state layers above, and leaves every other listener
+        // on the original gateway preflight behavior.
+        .layer(middleware::from_fn_with_state(
+            port == Some(CHAT_SERVICE_PORT),
+            gateway,
+        ))
 }
 
 /// The whole HTTP surface of the DEFAULT listener - literally [`app_for(None, state)`].
@@ -801,6 +932,20 @@ mod tests {
     }
 
     #[test]
+    fn chat_listener_and_child_root_are_explicit_and_isolated() {
+        assert_eq!(CHAT_SERVICE_PORT, 5182);
+        assert_eq!(
+            chat_database_root(Path::new("/tmp/service-root")),
+            PathBuf::from("/tmp/service-root/chat")
+        );
+        assert_ne!(
+            chat_database_root(Path::new("/tmp/service-root")),
+            PathBuf::from("/tmp/service-root")
+        );
+
+    }
+
+    #[test]
     fn app_state_is_a_cloneable_path_handle() {
         // axum requires the state to be Clone; the test/bin paths rely on being able
         // to hand the same value to `app()` and keep reading their own copy.
@@ -808,6 +953,10 @@ mod tests {
         let clone = state.clone();
         assert_eq!(clone, state);
         assert_eq!(state.database_root, PathBuf::from("/tmp/whatever"));
+        assert_eq!(
+            state.chat_database_root(),
+            PathBuf::from("/tmp/whatever/chat")
+        );
         // `new` accepts the shapes the callers actually have.
         assert_eq!(
             AppState::new(String::from("/a")).database_root,
@@ -875,7 +1024,6 @@ mod tests {
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             header::ACCESS_CONTROL_ALLOW_METHODS,
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            header::ACCESS_CONTROL_EXPOSE_HEADERS,
         ] {
             assert_eq!(
                 headers.get(&name).and_then(|value| value.to_str().ok()),
@@ -883,6 +1031,12 @@ mod tests {
                 "{name} must be the wildcard the transport publishes"
             );
         }
+        assert_eq!(
+            headers
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|value| value.to_str().ok()),
+            Some(typecrate_harness::server::HARNESS_EXPOSE_HEADERS)
+        );
         assert_eq!(
             headers
                 .get(PRIVATE_NETWORK_ALLOW_HEADER)
@@ -958,8 +1112,8 @@ mod tests {
         assert_eq!(
             headers
                 .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
-                .and_then(|value| value.to_str().ok()),
-            Some(GATEWAY_ALLOW_ALL)
+            .and_then(|value| value.to_str().ok()),
+            Some(typecrate_harness::server::HARNESS_EXPOSE_HEADERS)
         );
         assert_eq!(
             headers
@@ -1075,6 +1229,7 @@ mod tests {
     const COMFY_WORKFLOWS_PORT: u16 = 9350;
     const DECLARED_PORT: u16 = 8010;
     const PROVIDER_PORT: u16 = 8800;
+    const CHAT_PORT: u16 = CHAT_SERVICE_PORT;
     const AN_UNDECLARED_PORT: u16 = 8011;
 
     /// A data root that never has to exist: every request dialed below is a read, and the
@@ -1155,15 +1310,16 @@ mod tests {
     /// from: every ported row's port is in it, and the default listener is not.
     #[test]
     fn declared_ports_is_exactly_the_set_of_ports_the_route_tree_declares() {
-        // Today's tree declares exactly five ports: the three Comfy listener groups (9000 is
-        // the gateway plus the preferences row, 9300 the cloud worker, 9350 the workflows
-        // collection worker), the `port: 8010` health group, and the five `port: 8800`
-        // provider groups. Adding or removing a `, port:` group is therefore an explicit edit
+        // Today's tree declares exactly six ports: chat 5182 (three Harness rows plus two facade
+        // rows), the three Comfy listener groups (9000 is the gateway plus the preferences row,
+        // 9300 the cloud worker, 9350 the workflows collection worker), the `port: 8010` health
+        // group, and the five `port: 8800` provider groups. Adding or removing a `, port:` group is therefore an explicit edit
         // here, not a silent drift. Ascending, because that is the order `declared_ports()`
         // promises the bin binds.
         assert_eq!(
             declared_ports(),
             vec![
+                CHAT_PORT,
                 DECLARED_PORT,
                 PROVIDER_PORT,
                 COMFY_GATEWAY_PORT,
@@ -1208,8 +1364,12 @@ mod tests {
             5
         );
         assert_eq!(
+            rows.iter().filter(|row| row.port == Some(CHAT_PORT)).count(),
+            5
+        );
+        assert_eq!(
             rows.iter().filter(|row| row.port.is_none()).count(),
-            rows.len() - 11
+            rows.len() - 16
         );
     }
 
@@ -1397,7 +1557,6 @@ mod tests {
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             header::ACCESS_CONTROL_ALLOW_METHODS,
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            header::ACCESS_CONTROL_EXPOSE_HEADERS,
         ] {
             assert_eq!(
                 response
@@ -1408,6 +1567,13 @@ mod tests {
                 "{name} is the transport's on every listener"
             );
         }
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|value| value.to_str().ok()),
+            Some(typecrate_harness::server::HARNESS_EXPOSE_HEADERS)
+        );
         assert_eq!(
             response
                 .headers()

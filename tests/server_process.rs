@@ -441,3 +441,176 @@ async fn the_executable_names_a_value_that_is_not_valid_text() {
         "the default `info` filter runs, so the request line is printed"
     );
 }
+
+/// SIGTERM must drain both the generic listener and the declared chat listener, then flush both
+/// cached roots. The child has its own runtime cache, so this test does not disturb other tests'
+/// in-process runtimes.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_flushes_the_generic_and_chat_roots() {
+    let _slot = CHILD_LOCK.lock().await;
+    let root = ScratchRoot::new("shutdown-all-roots");
+    let _ = std::fs::remove_dir_all(&root.path);
+    std::fs::create_dir_all(&root.path).expect("the shutdown scratch root is recreated");
+    let database_root = normalize_lexically(&root.path);
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_typecrate-services-server"));
+    command
+        .arg("--addr")
+        .arg(LOOPBACK)
+        .arg("--port")
+        .arg("0")
+        .arg("--database-root")
+        .arg(&database_root)
+        .env("HARNESS_THREAD_EXECUTION", "inline")
+        .env("HARNESS_IO_EXECUTION", "inline")
+        .env_remove("CHAT_ASSISTANT_PROVIDER_URL")
+        .env_remove("CHAT_ASSISTANT_API_KEY")
+        .env_remove("CHAT_ASSISTANT_MODEL")
+        .env_remove("HARNESS_BASE_URL")
+        .env_remove("HARNESS_API_KEY")
+        .env_remove("HARNESS_MODEL")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("TYPECRATE_SERVICES_TLS_CERT")
+        .env_remove("TYPECRATE_SERVICES_TLS_KEY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = command.spawn().expect("the services child spawns");
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let mut banner = BufReader::new(stdout).lines();
+    let listening = banner_line(&mut banner).await;
+    let port = announced_port(&listening);
+    let stdout_task = tokio::spawn(read_to_eof(banner));
+    let stderr_task = tokio::spawn(read_to_eof(BufReader::new(stderr).lines()));
+
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("a plain HTTP client builds");
+    for base in [
+        format!("http://{LOOPBACK}:{port}"),
+        format!(
+            "http://{LOOPBACK}:{}",
+            typecrate_services::server::CHAT_SERVICE_PORT
+        ),
+    ] {
+        let response = http
+            .post(format!("{base}/v1/harness/sessions"))
+            .header("content-type", "application/json")
+            .body(r#"{"harness":"instruct"}"#)
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("{base} answers the session create: {error}"));
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::CREATED,
+            "{base} creates through its own root"
+        );
+    }
+
+    // The executable's chat listener also mounts the facade with the socket's real port. This
+    // request happens after the two durable writes, so it proves mount/identity and the subsequent
+    // SIGTERM flush without weakening the early-health store-independence test in harness_gateway.
+    let health_response = http
+        .get(format!(
+            "http://{LOOPBACK}:{}/v1/chat-assistant/health",
+            typecrate_services::server::CHAT_SERVICE_PORT
+        ))
+        .send()
+        .await
+        .expect("the services chat listener answers facade health");
+    assert_eq!(health_response.status(), reqwest::StatusCode::OK);
+    let health_epoch = health_response
+        .headers()
+        .get("x-harness-epoch")
+        .and_then(|value| value.to_str().ok())
+        .expect("facade health carries the process epoch")
+        .to_owned();
+    assert_eq!(
+        health_response
+            .headers()
+            .get("access-control-expose-headers")
+            .and_then(|value| value.to_str().ok()),
+        Some(typecrate_harness::server::HARNESS_EXPOSE_HEADERS)
+    );
+    let health: serde_json::Value = health_response
+        .json()
+        .await
+        .expect("facade health is JSON");
+    assert_eq!(health["port"].as_u64(), Some(5182));
+    assert_eq!(health["service"].as_str(), Some("noobscript-chat-assistant"));
+    assert_eq!(health["epoch"].as_str(), Some(health_epoch.as_str()));
+
+    let pid = child.id().expect("the child is running").to_string();
+    std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("SIGTERM is delivered");
+    let status = tokio::time::timeout(DRAIN_TIMEOUT, child.wait())
+        .await
+        .expect("the services process stops on SIGTERM")
+        .expect("the exit status is readable");
+    assert_eq!(status.code(), Some(0));
+
+    let stdout = read_with_timeout(stdout_task, "stdout").await;
+    let _stderr = read_with_timeout(stderr_task, "stderr").await;
+    assert_eq!(
+        stdout.last().map(String::as_str),
+        Some("typecrate-services-server: shutdown complete")
+    );
+    assert!(database_root.join("harness/index.json").is_file());
+    assert!(database_root.join("chat/harness/index.json").is_file());
+    drop(root);
+}
+
+#[tokio::test]
+async fn invalid_native_manifest_refuses_services_before_readiness() {
+    const DEFAULT_A9: &str = include_str!(
+        "../../harness/tests/fixtures/deployment/default-a9.json"
+    );
+
+    let _slot = CHILD_LOCK.lock().await;
+    let root = ScratchRoot::new("native-manifest-refusal");
+    let database_root = normalize_lexically(&root.path);
+    let malformed = "{not-json";
+    let wrong_version = DEFAULT_A9.replacen("\"version\": 1", "\"version\": 2", 1);
+    let unknown_callback = DEFAULT_A9.replacen(
+        "\"native\": true",
+        "\"native\": true, \"setup\": \"() => {}\"",
+        1,
+    );
+
+    for raw in [malformed, wrong_version.as_str(), unknown_callback.as_str()] {
+        let expected = typecrate_harness::deployment::NativeDeploymentManifest::parse(raw)
+            .expect_err("the accepted parser rejects the invalid fixture")
+            .message()
+            .to_owned();
+        let output = tokio::process::Command::new(env!(
+            "CARGO_BIN_EXE_typecrate-services-server"
+        ))
+        .arg("--addr")
+        .arg(LOOPBACK)
+        .arg("--port")
+        .arg("0")
+        .arg("--database-root")
+        .arg(&database_root)
+        .env("CHAT_ASSISTANT_DEPLOYMENT_MANIFEST", raw)
+        .env_remove(LEVEL_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .expect("the refusing Services process exits");
+
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, Vec::<u8>::new());
+        assert_eq!(
+            String::from_utf8(output.stderr).expect("startup diagnostic is UTF-8"),
+            format!("typecrate-services-server: {expected}\n")
+        );
+    }
+}

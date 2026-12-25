@@ -2,9 +2,9 @@
 //!
 //! Every request here goes over a real TCP socket to a real `axum::serve` of
 //! `typecrate_services::server::app(state)` - the router `src/bin/server.rs` serves on its DEFAULT
-//! listener, and the one router the bridge can appear on, because the harness route file declares
-//! no `, port:` trailer - so what is under test is the BRIDGE, not a re-run of the harness's own
-//! suite:
+//! listener for the unported generic Harness rows. The chat rows and facade are served by
+//! `app_for(Some(5182), ..)` on the independent chat listener - so what is under test is the BRIDGE,
+//! not a re-run of the harness's own suite:
 //!
 //!   * the discovered route module (`packages/typecrate/harness/endpoint/harness/harness-route.rs`)
 //!     is mounted on the gateway's `/v1/harness` prefix and hands the request to
@@ -64,7 +64,10 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use typecrate_services::server::{AppState, app, normalize_lexically};
+use typecrate_harness::runtime::{self, RuntimeRoot};
+use typecrate_services::server::{
+    AppState, CHAT_SERVICE_PORT, app_for_bound, normalize_lexically,
+};
 
 /// How long a frame or a shutdown may take before this test calls it hung. Everything here is
 /// in-process and local: sub-millisecond is the real answer, so 5s only catches a hang.
@@ -117,10 +120,10 @@ const STREAM_UPGRADE_SENTENCE: &str = "GET /stream expects a WebSocket upgrade (
 /// path `packages/typecrate/harness/endpoint/harness/harness-route.rs` sorts before every
 /// `packages/typecrate/services/examples/...` route file, so these three are the FIRST rows of
 /// `GET /v1/services/routes`. Pinned here as (method, path, summary) - `tests/server_http.rs` pins
-/// the same triples inside the whole table (nineteen rows there, because the `health` sample also
-/// declares itself on port 8010). The bridge itself declares no `, port:` trailer, so all three
-/// rows belong to the default listener - asserted below, because that is what keeps `app()` the
-/// complete harness surface.
+/// the same triples inside the whole table (thirty-four rows there, because the `health` sample also
+/// declares itself on port 8010, chat declares the same three Harness paths on 5182, and the two
+/// facade paths share that listener). The generic group has no port; the chat groups select the
+/// child `chat` root.
 const HARNESS_ROWS: [(&str, &str, &str); 3] = [
     ("ANY", "/v1/harness", "Underload harness service document"),
     (
@@ -132,6 +135,33 @@ const HARNESS_ROWS: [(&str, &str, &str); 3] = [
         "ANY",
         "/v1/harness/{*rest}",
         "Underload harness API resources",
+    ),
+];
+
+const CHAT_HARNESS_ROWS: [(&str, &str, &str); 3] = [
+    ("ANY", "/v1/harness", "Chat Harness service document on port 5182"),
+    (
+        "ANY",
+        "/v1/harness/stream",
+        "Chat Harness realtime stream on port 5182 (harness.v1 WebSocket)",
+    ),
+    (
+        "ANY",
+        "/v1/harness/{*rest}",
+        "Chat Harness API resources on port 5182",
+    ),
+];
+
+const CHAT_ASSISTANT_ROWS: [(&str, &str, &str); 2] = [
+    (
+        "ANY",
+        "/v1/chat-assistant",
+        "Chat assistant service document on port 5182",
+    ),
+    (
+        "ANY",
+        "/v1/chat-assistant/{*rest}",
+        "Chat assistant API resources on port 5182",
     ),
 ];
 
@@ -203,6 +233,11 @@ struct TestServer {
 
 impl TestServer {
     async fn start(state: AppState) -> Self {
+        Self::start_for(None, state).await
+    }
+
+    /// Starts the same generated router the executable uses, optionally selecting a declared port.
+    async fn start_for(port: Option<u16>, state: AppState) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("an ephemeral loopback port is available");
@@ -212,7 +247,7 @@ impl TestServer {
 
         let (sender, receiver) = oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
-            axum::serve(listener, app(state))
+            axum::serve(listener, app_for_bound(port, state, local.port()))
                 .with_graceful_shutdown(async move {
                     let _ = receiver.await;
                 })
@@ -229,6 +264,16 @@ impl TestServer {
 
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
+    }
+
+    /// The actual ephemeral socket port, used to pin facade health identity.
+    fn port(&self) -> u16 {
+        self.base_url
+            .rsplit_once(':')
+            .expect("the loopback URL has a port")
+            .1
+            .parse()
+            .expect("the bound port is numeric")
     }
 
     /// The same address as a `ws://` target, for the `harness.v1` handshake. The authority is the
@@ -472,7 +517,6 @@ fn assert_wildcard_cors(headers: &HeaderMap) {
         ACCESS_CONTROL_ALLOW_ORIGIN,
         ACCESS_CONTROL_ALLOW_METHODS,
         ACCESS_CONTROL_ALLOW_HEADERS,
-        ACCESS_CONTROL_EXPOSE_HEADERS,
     ] {
         assert_eq!(
             headers.get(&name).and_then(|value| value.to_str().ok()),
@@ -480,6 +524,12 @@ fn assert_wildcard_cors(headers: &HeaderMap) {
             "{name} must be the wildcard the gateway publishes"
         );
     }
+    assert_eq!(
+        headers
+            .get(ACCESS_CONTROL_EXPOSE_HEADERS)
+            .and_then(|value| value.to_str().ok()),
+        Some(typecrate_harness::server::HARNESS_EXPOSE_HEADERS)
+    );
     assert_eq!(
         headers
             .get(&PRIVATE_NETWORK_ALLOW_HEADER)
@@ -625,17 +675,16 @@ async fn health_the_empty_page_a_created_session_and_the_catalogue_reads_answer_
         "the durable document is below the root the state carries"
     );
 
-    // The tool catalogue: the shipped registry's 41 LISTED rows - 46 rows exist in
-    // `tools/catalogue.rs` (`catalogue::ENTRIES: [Entry; 46]`), and the five the manifest marks
+    // The tool catalogue: the shipped registry's 43 LISTED rows - 48 rows exist in
+    // `tools/catalogue.rs` (`catalogue::ENTRIES: [Entry; 48]`), and the five the manifest marks
     // `listed: false` (`catalogue::UNLISTED: [&str; 5]`) are withheld from the server listing, so
     // they must not appear here. The figure is the one the harness crate pins for its OWN listener
-    // (`../harness/tests/http_host.rs:1973-1979`, "46 generated rows minus the five `listed:
-    // false` rows this table carries"), because this gateway serves that crate's catalogue rather
-    // than a copy of it - so a
-    // catalogue row added or renamed on the harness side moves this number too (the R2 re-sync
-    // added the nine listed rows on top of the previous 32, which is what took 32 to 41; before
-    // that, harness `c25647c` added the listed `records` row, taking 31 to 32).
-    // The contract's own `timeNow` is among the 41. The DEFAULT page is 25 of those 41
+    // (`../harness/tests/http_host.rs`, "48 generated rows minus the five `listed: false` rows
+    // this table carries"), because this gateway serves that crate's catalogue rather than a copy
+    // of it. R9's `userPress` and `userAttach` rows are the two intentional additions from the
+    // previous 41-row catalogue; the six browser rows are `screenshot`, `browser`, `userClick`,
+    // `userType`, `userPress`, and `userAttach`.
+    // The contract's own `timeNow` is among the 43. The DEFAULT page is 25 of those 43
     // (`contract::PAGE_LIMIT_DEFAULT`), which is why this read asks for the maximum page - a
     // gateway bug that dropped the query string would show up here as 25 rows and a cursor.
     let tools = Reply::send(http.get(server.url("/v1/harness/tools?limit=100"))).await;
@@ -648,12 +697,12 @@ async fn health_the_empty_page_a_created_session_and_the_catalogue_reads_answer_
         .collect();
     assert_eq!(
         names.len(),
-        41,
+        43,
         "the whole LISTED shipped catalogue is reachable through the gateway"
     );
     assert_eq!(
         tools.body["limit"],
-        json!(41),
+        json!(43),
         "`limit` echoes the EFFECTIVE size"
     );
     assert_eq!(
@@ -665,9 +714,9 @@ async fn health_the_empty_page_a_created_session_and_the_catalogue_reads_answer_
         names.contains(&"timeNow"),
         "`timeNow` is a shipped tool and must be reachable through the gateway: {names:?}"
     );
-    // The listing rule (`catalogue::is_listed`): these four exist in the registry for the session
+    // The listing rule (`catalogue::is_listed`): these five exist in the registry for the session
     // toolbox and the execution dispatch, but the server never advertises them.
-    for withheld in ["toolCancel", "threadSend", "threadRead", "threadList"] {
+    for withheld in ["toolCancel", "threadDelete", "threadSend", "threadRead", "threadList"] {
         assert!(
             !names.contains(&withheld),
             "`{withheld}` is `listed: false` and must not be advertised by /tools: {names:?}"
@@ -899,7 +948,7 @@ async fn the_static_stream_route_is_the_one_the_router_picks() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_listing_reports_the_three_harness_rows_first_and_as_any() {
+async fn the_listing_reports_generic_and_chat_harness_rows_as_any() {
     let root = HarnessRoot::new("listing-rows");
     let server = TestServer::start(root.state()).await;
 
@@ -919,37 +968,76 @@ async fn the_listing_reports_the_three_harness_rows_first_and_as_any() {
         })
         .collect();
 
-    // The harness rows keep their route-file order and are contiguous in the listing; the Comfy
-    // bridge sorts before them because `packages/typecrate/comfy/...` < `packages/typecrate/harness/...`.
-    let harness_rows: Vec<(&str, &str, &str)> = rows
+    // The three generic rows stay unported; the same three paths are declared again on chat 5182
+    // with distinct summaries. Both groups are generated from this one route file.
+    let generic_rows: Vec<(&str, &str, &str)> = listed_rows
         .iter()
-        .copied()
-        .filter(|(_, path, _)| path.starts_with("/v1/harness"))
+        .filter(|row| {
+            row["path"].as_str().is_some_and(|path| path.starts_with("/v1/harness"))
+                && row.get("port").is_none()
+        })
+        .map(|row| {
+            (
+                row["method"].as_str().unwrap_or_default(),
+                row["path"].as_str().unwrap_or_default(),
+                row["summary"].as_str().unwrap_or_default(),
+            )
+        })
         .collect();
-    assert_eq!(
-        &harness_rows[..],
-        &HARNESS_ROWS[..],
-        "the bridge registers exactly the three harness paths: {rows:?}"
-    );
-    // And the bridge declares no `, port:` trailer, so none of its rows carries a `port` key: the
-    // whole harness surface belongs to the DEFAULT listener, i.e. to the `app()` router this file
-    // serves. The ported rows this build compiles in (Comfy on 9000/9300/9350, the `health` sample
-    // on 8010) are therefore NOT the bridge's paths, and the extra listeners hold no harness route
-    // at all - pinned over a socket by
-    // `tests/server_http.rs::a_port_listener_serves_only_the_groups_that_declare_it`, which asserts
-    // that listener 404s `/v1/harness` without an `allow` header.
+    assert_eq!(&generic_rows[..], &HARNESS_ROWS[..]);
+
+    let chat_rows: Vec<(&str, &str, &str)> = listed_rows
+        .iter()
+        .filter(|row| {
+            row.get("port") == Some(&serde_json::json!(5182))
+                && row["path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with("/v1/harness"))
+        })
+        .map(|row| {
+            (
+                row["method"].as_str().unwrap_or_default(),
+                row["path"].as_str().unwrap_or_default(),
+                row["summary"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(&chat_rows[..], &CHAT_HARNESS_ROWS[..]);
+
+    let facade_rows: Vec<(&str, &str, &str)> = listed_rows
+        .iter()
+        .filter(|row| {
+            row.get("port") == Some(&serde_json::json!(5182))
+                && row["path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with("/v1/chat-assistant"))
+        })
+        .map(|row| {
+            (
+                row["method"].as_str().unwrap_or_default(),
+                row["path"].as_str().unwrap_or_default(),
+                row["summary"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(&facade_rows[..], &CHAT_ASSISTANT_ROWS[..]);
+
     for row in listed_rows.iter().filter(|row| {
         row["path"]
             .as_str()
-            .is_some_and(|path| path.starts_with("/v1/harness"))
+            .is_some_and(|path| {
+                path.starts_with("/v1/harness") || path.starts_with("/v1/chat-assistant")
+            })
     }) {
         assert!(
-            row.get("port").is_none(),
-            "a harness row declares a listener, which the bridge never does: {row}"
+            row.get("port").is_none() || row.get("port") == Some(&serde_json::json!(5182)),
+            "a harness/facade row declares only the generic or chat listener: {row}"
         );
     }
-    // No builtin path is claimed by the bridge, and no bridge path is claimed twice.
-    for (_, path, _) in &rows[..HARNESS_ROWS.len()] {
+    // No builtin path is claimed by either bridge group.
+    for (_, path, _) in &rows[..HARNESS_ROWS.len()
+        + CHAT_HARNESS_ROWS.len()
+        + CHAT_ASSISTANT_ROWS.len()] {
         assert!(
             ![
                 "/",
@@ -1029,7 +1117,7 @@ async fn a_cors_preflight_is_answered_before_routing_and_a_bare_options_is_still
     );
     assert_eq!(
         preflight.header(&ACCESS_CONTROL_EXPOSE_HEADERS).as_deref(),
-        Some("*")
+        Some(typecrate_harness::server::HARNESS_EXPOSE_HEADERS)
     );
     assert_eq!(
         preflight.header(&PRIVATE_NETWORK_ALLOW_HEADER).as_deref(),
@@ -1074,7 +1162,7 @@ async fn a_cors_preflight_is_answered_before_routing_and_a_bare_options_is_still
         );
         assert_eq!(
             nested.header(&ACCESS_CONTROL_EXPOSE_HEADERS).as_deref(),
-            Some("*")
+            Some(typecrate_harness::server::HARNESS_EXPOSE_HEADERS)
         );
         assert_eq!(
             nested.header(&PRIVATE_NETWORK_ALLOW_HEADER).as_deref(),
@@ -1226,4 +1314,324 @@ async fn the_gateway_admits_any_body_size_and_the_harness_keeps_its_domain_refus
     assert_eq!(bad_input.message(), "A task must be a string.");
 
     server.shutdown().await;
+}
+
+/// Early facade health is store-independent and reports the ephemeral socket's actual port. The
+/// following preflight and unknown route exercise the same listener's CORS and public 404 envelope.
+#[tokio::test]
+async fn chat_facade_health_is_early_and_uses_the_actual_bound_port() {
+    let root = HarnessRoot::new("chat-facade-early-health");
+    let chat = TestServer::start_for(Some(CHAT_SERVICE_PORT), root.state()).await;
+
+    let health = Reply::send(
+        client()
+            .get(chat.url("/v1/chat-assistant/health"))
+            .header(ORIGIN, "null"),
+    )
+    .await;
+    assert_eq!(health.status, StatusCode::OK, "{}", health.text);
+
+    let epoch = typecrate_harness::events::process_epoch();
+    assert_eq!(
+        health.body,
+        json!({
+            "ok": true,
+            "service": "noobscript-chat-assistant",
+            "api_version": "v1",
+            "api_root": "/v1/chat-assistant",
+            "port": chat.port(),
+            "epoch": epoch,
+        })
+    );
+    assert_eq!(health.header(&EPOCH_HEADER).as_deref(), Some(epoch));
+    assert_wildcard_cors(&health.headers);
+    assert_eq!(
+        root.entries(),
+        Vec::<String>::new(),
+        "early health must not open or create the chat store"
+    );
+
+    let preflight = Reply::send(
+        client()
+            .request(
+                reqwest::Method::OPTIONS,
+                chat.url("/v1/chat-assistant/health"),
+            )
+            .header(REQUEST_METHOD_HEADER, "GET")
+            .header(ACCESS_CONTROL_REQUEST_HEADERS, "content-type, x-a71"),
+    )
+    .await;
+    assert_eq!(preflight.status, StatusCode::NO_CONTENT);
+    assert_eq!(preflight.text, "");
+    assert_eq!(
+        preflight.header(&ACCESS_CONTROL_ALLOW_ORIGIN).as_deref(),
+        Some("*")
+    );
+    assert_eq!(
+        preflight.header(&ACCESS_CONTROL_EXPOSE_HEADERS).as_deref(),
+        Some(typecrate_harness::server::HARNESS_EXPOSE_HEADERS)
+    );
+    assert_eq!(
+        preflight.header(&PRIVATE_NETWORK_ALLOW_HEADER).as_deref(),
+        Some("true")
+    );
+    assert_eq!(preflight.header(&ACCESS_CONTROL_ALLOW_CREDENTIALS), None);
+    assert_eq!(
+        preflight.header(&ACCESS_CONTROL_ALLOW_METHODS).as_deref(),
+        Some("GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS")
+    );
+    assert_eq!(
+        preflight.header(&ACCESS_CONTROL_ALLOW_HEADERS).as_deref(),
+        Some("content-type, x-a71")
+    );
+    assert_eq!(preflight.header(&reqwest::header::VARY), None);
+    assert_eq!(root.entries(), Vec::<String>::new());
+
+    let missing = Reply::send(client().get(chat.url("/v1/chat-assistant/nope"))).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.text);
+    assert_eq!(
+        missing.message(),
+        "Unknown chat-assistant route: GET /v1/chat-assistant/nope. This server serves the chat-assistant API at /v1/chat-assistant/conversations (the generic harness is /v1/harness)."
+    );
+    assert_wildcard_cors(&missing.headers);
+
+    chat.shutdown().await;
+}
+
+/// Generic and chat memory roots are independent in one Services process. Session deletion and
+/// agent-overlay shutdown stay in memory, and no durable root or agent file is created.
+#[tokio::test]
+async fn memory_service_roots_are_independent_and_flush_without_agent_files() {
+    let root = HarnessRoot::new("memory-service-roots");
+    let generic_root = RuntimeRoot::memory_with_hint(root.path().join("generic-memory"));
+    let chat_root = RuntimeRoot::memory_with_hint(root.path().join("chat-memory"));
+    let state = root
+        .state()
+        .with_harness_root(generic_root.clone())
+        .with_chat_root(chat_root.clone());
+    let generic = TestServer::start(state.clone()).await;
+    let chat = TestServer::start_for(Some(CHAT_SERVICE_PORT), state).await;
+
+    let generic_id = create_session(&generic).await;
+    let chat_id = create_session(&chat).await;
+    assert_ne!(generic_id, chat_id);
+
+    let generic_sessions = Reply::send(client().get(generic.url("/v1/harness/sessions"))).await;
+    assert_eq!(generic_sessions.status, StatusCode::OK);
+    assert_eq!(generic_sessions.body["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(generic_sessions.body["items"][0]["id"], json!(generic_id.clone()));
+    let chat_sessions = Reply::send(client().get(chat.url("/v1/harness/sessions"))).await;
+    assert_eq!(chat_sessions.status, StatusCode::OK);
+    assert_eq!(chat_sessions.body["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(chat_sessions.body["items"][0]["id"], json!(chat_id.clone()));
+
+    // Both overlay writes are memory-only and must not create an agents.json beside the hint.
+    for memory_root in [&generic_root, &chat_root] {
+        let active = runtime::cached_runtime_root(memory_root)
+            .expect("the memory runtime was created by the session request");
+        active.save_agents().expect("the memory agent overlay flushes");
+        assert!(!memory_root.path().join("harness/agents.json").exists());
+    }
+
+    let deleted = Reply::send(
+        client().delete(chat.url(&format!("/v1/harness/sessions/{chat_id}"))),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text);
+    let remaining = Reply::send(client().get(chat.url("/v1/harness/sessions"))).await;
+    assert_eq!(remaining.body["items"].as_array().map(Vec::len), Some(0));
+    let generic_still = Reply::send(client().get(generic.url("/v1/harness/sessions"))).await;
+    assert_eq!(generic_still.body["items"][0]["id"], json!(generic_id.clone()));
+
+    generic.shutdown().await;
+    chat.shutdown().await;
+    typecrate_harness::server::flush_root(&generic_root).expect("generic memory flush");
+    typecrate_harness::server::flush_root(&chat_root).expect("chat memory flush");
+    runtime::evict_runtime_root(&generic_root);
+    runtime::evict_runtime_root(&chat_root);
+
+    assert_eq!(root.entries(), Vec::<String>::new());
+    assert!(!generic_root.path().exists());
+    assert!(!chat_root.path().exists());
+}
+
+/// Port 5182 selects `<root>/chat` for REST and WebSocket while the default listener keeps `<root>`.
+#[tokio::test]
+async fn chat_listener_uses_the_child_root_and_streams_on_the_same_runtime() {
+    let root = HarnessRoot::new("chat-listener-root");
+    let generic = TestServer::start(root.state()).await;
+    let chat = TestServer::start_for(Some(CHAT_SERVICE_PORT), root.state()).await;
+
+    let generic_id = create_session(&generic).await;
+    let chat_id = create_session(&chat).await;
+
+    let generic_sessions = Reply::send(client().get(generic.url("/v1/harness/sessions"))).await;
+    assert_eq!(generic_sessions.status, StatusCode::OK, "{}", generic_sessions.text);
+    assert_eq!(generic_sessions.body["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(generic_sessions.body["items"][0]["id"], json!(generic_id.clone()));
+
+    let chat_sessions = Reply::send(client().get(chat.url("/v1/harness/sessions"))).await;
+    assert_eq!(chat_sessions.status, StatusCode::OK, "{}", chat_sessions.text);
+    assert_eq!(chat_sessions.body["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(chat_sessions.body["items"][0]["id"], json!(chat_id.clone()));
+    assert_eq!(root.entries(), vec!["chat".to_owned(), "harness".to_owned()]);
+    assert!(root.path().join("harness/index.json").is_file());
+    assert!(root.path().join("chat/harness/index.json").is_file());
+
+    let (_, chat_epoch) = boot(&chat).await;
+    let mut stream = Stream::connect(&chat, Some("harness.v1"), Some("null")).await;
+    assert_eq!(stream.status, StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(
+        stream
+            .headers
+            .get(&EPOCH_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        Some(chat_epoch.as_str())
+    );
+    assert_wildcard_cors(&stream.headers);
+    let welcome = stream.expect_frame("welcome").await;
+    assert_eq!(welcome["epoch"], json!(chat_epoch));
+
+    let preflight = Reply::send(
+        client()
+            .request(reqwest::Method::OPTIONS, chat.url("/v1/harness"))
+            .header(REQUEST_METHOD_HEADER, "POST")
+            .header(ACCESS_CONTROL_REQUEST_HEADERS, "content-type"),
+    )
+    .await;
+    assert_eq!(preflight.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight.header(&ACCESS_CONTROL_EXPOSE_HEADERS).as_deref(),
+        Some(typecrate_harness::server::HARNESS_EXPOSE_HEADERS)
+    );
+    assert_eq!(preflight.header(&ACCESS_CONTROL_ALLOW_ORIGIN).as_deref(), Some("*"));
+    assert_eq!(
+        preflight.header(&PRIVATE_NETWORK_ALLOW_HEADER).as_deref(),
+        Some("true")
+    );
+    assert_eq!(preflight.header(&ACCESS_CONTROL_ALLOW_CREDENTIALS), None);
+
+    chat.shutdown().await;
+    generic.shutdown().await;
+}
+
+/// A49: the native manifest is registered only for the chat child root. The generic listener keeps
+/// its shipped registry and plugin catalogue while chat selects the composed native cards/plugins.
+#[tokio::test]
+async fn native_manifest_is_isolated_to_the_services_chat_root() {
+    const DEFAULT_A9: &str = include_str!(
+        "../../harness/tests/fixtures/deployment/default-a9.json"
+    );
+
+    let root = HarnessRoot::new("native-manifest-chat-only");
+    let state = root.state();
+    let chat_root = state.chat_runtime_root();
+    runtime::prepare_chat_deployment_text(&chat_root, DEFAULT_A9)
+        .expect("the default A9 manifest registers for chat");
+
+    let generic = TestServer::start(state.clone()).await;
+    let chat = TestServer::start_for(Some(CHAT_SERVICE_PORT), state.clone()).await;
+
+    // Startup composition does not open either store, and facade health remains early.
+    let health = Reply::send(client().get(chat.url("/v1/chat-assistant/health"))).await;
+    assert_eq!(health.status, StatusCode::OK, "{}", health.text);
+    assert_eq!(health.body["service"], json!("noobscript-chat-assistant"));
+    assert_eq!(health.body["port"], json!(chat.port()));
+    assert_eq!(root.entries(), Vec::<String>::new());
+
+    let generic_cards = Reply::send(client().get(generic.url("/v1/harness/harnesses"))).await;
+    assert_eq!(generic_cards.status, StatusCode::OK, "{}", generic_cards.text);
+    let generic_names: Vec<String> = generic_cards.body["items"]
+        .as_array()
+        .expect("generic harness items")
+        .iter()
+        .map(|row| row["name"].as_str().expect("generic card name").to_owned())
+        .collect();
+    assert_eq!(
+        generic_names,
+        vec![
+            "general".to_owned(),
+            "instruct".to_owned(),
+            "research".to_owned(),
+            "workspace".to_owned(),
+            "reviewer".to_owned(),
+            "planner".to_owned(),
+            "debugger".to_owned(),
+            "chat".to_owned(),
+        ]
+    );
+
+    let chat_cards = Reply::send(client().get(chat.url("/v1/harness/harnesses"))).await;
+    assert_eq!(chat_cards.status, StatusCode::OK, "{}", chat_cards.text);
+    let chat_names: Vec<String> = chat_cards.body["items"]
+        .as_array()
+        .expect("chat harness items")
+        .iter()
+        .map(|row| row["name"].as_str().expect("chat card name").to_owned())
+        .collect();
+    assert_eq!(
+        chat_names,
+        vec!["chat".to_owned(), "pure".to_owned(), "extra".to_owned()]
+    );
+
+    let generic_plugins = Reply::send(client().get(generic.url("/v1/harness/plugins"))).await;
+    assert_eq!(generic_plugins.status, StatusCode::OK, "{}", generic_plugins.text);
+    let generic_plugin_names: Vec<String> = generic_plugins.body["items"]
+        .as_array()
+        .expect("generic plugin items")
+        .iter()
+        .map(|row| row["name"].as_str().expect("generic plugin name").to_owned())
+        .collect();
+    assert_eq!(
+        generic_plugin_names,
+        vec![
+            "async-ping".to_owned(),
+            "context-compaction".to_owned(),
+            "context-trimmer".to_owned(),
+            "chat-preload".to_owned(),
+        ]
+    );
+
+    let chat_plugins = Reply::send(client().get(chat.url("/v1/harness/plugins"))).await;
+    assert_eq!(chat_plugins.status, StatusCode::OK, "{}", chat_plugins.text);
+    let chat_plugin_names: Vec<String> = chat_plugins.body["items"]
+        .as_array()
+        .expect("chat plugin items")
+        .iter()
+        .map(|row| row["name"].as_str().expect("chat plugin name").to_owned())
+        .collect();
+    assert_eq!(chat_plugin_names, vec!["chat-preload".to_owned()]);
+
+    let generic_custom = Reply::send(
+        client()
+            .post(generic.url("/v1/harness/sessions"))
+            .json(&json!({ "harness": "pure" })),
+    )
+    .await;
+    assert_eq!(generic_custom.status, StatusCode::NOT_FOUND);
+    assert_eq!(generic_custom.message(), "Unknown harness \"pure\".");
+
+    let chat_custom = Reply::send(
+        client()
+            .post(chat.url("/v1/harness/sessions"))
+            .json(&json!({ "harness": "pure" })),
+    )
+    .await;
+    assert_eq!(chat_custom.status, StatusCode::CREATED, "{}", chat_custom.text);
+    assert_eq!(chat_custom.body["session"]["harness"], json!("pure"));
+
+    // The generic root did not acquire the native card or its plugin selection.
+    let generic_still = Reply::send(client().get(generic.url("/v1/harness/harnesses"))).await;
+    let still_names: Vec<String> = generic_still.body["items"]
+        .as_array()
+        .expect("generic harness items remain")
+        .iter()
+        .map(|row| row["name"].as_str().expect("generic card name").to_owned())
+        .collect();
+    assert_eq!(still_names, generic_names);
+
+    generic.shutdown().await;
+    chat.shutdown().await;
+    runtime::evict_runtime_root(&state.harness_runtime_root());
+    runtime::evict_runtime_root(&chat_root);
 }

@@ -47,7 +47,7 @@ mod native {
     use typecrate_services::logging::{self, LEVEL_ENV};
     use typecrate_services::server::tls::{self, TlsSettings};
     use typecrate_services::server::{
-        AppState, app_for, declared_ports, default_database_root, normalize_lexically,
+        AppState, app_for, app_for_bound, declared_ports, default_database_root, normalize_lexically,
     };
 
     /// Exit code for a clean Ctrl+C/SIGTERM shutdown.
@@ -848,9 +848,14 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
     async fn wait_for_shutdown(mut seen: watch::Receiver<bool>) {
         while !*seen.borrow_and_update() {
             if seen.changed().await.is_err() {
-                return;
+                break;
             }
         }
+
+        // A request that was already in flight may have created a root after the signal task's
+        // first pass. Close that root too before this listener finishes draining; the final
+        // `flush_all` below then checkpoints the complete cache.
+        typecrate_harness::server::begin_shutdown_all();
     }
 
     /// Binds, serves, and stops accepting on the first shutdown signal.
@@ -866,6 +871,15 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
     /// `app_for(Some(port), state)` beside the default `app_for(None, state)`.
     async fn serve(config: Config) -> i32 {
         let state = AppState::new(config.database_root);
+
+        // The manifest belongs to the isolated chat root only. Parse and compose it before any
+        // listener is bound or readiness is printed; the generic `<root>` runtime never reads it.
+        if let Err(error) =
+            typecrate_harness::server::prepare_chat_deployment_root(&state.chat_runtime_root())
+        {
+            eprintln!("typecrate-services-server: {}", error.message);
+            return EXIT_RUNTIME;
+        }
 
         // The extra listeners are DERIVED from the compiled-in route table, never
         // configured: `server::declared_ports()` reads the same table the routers are built
@@ -1042,13 +1056,13 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
                     Some(acceptor) => {
                         axum::serve(
                             tls::TlsListener::new(listener, acceptor),
-                            tls::with_https_scheme(app_for(Some(port), state)),
+                            tls::with_https_scheme(app_for_bound(Some(port), state, _bound.port())),
                         )
                         .with_graceful_shutdown(wait_for_shutdown(stop))
                         .await
                     }
                     None => {
-                        axum::serve(listener, app_for(Some(port), state))
+                        axum::serve(listener, app_for_bound(Some(port), state, _bound.port()))
                             .with_graceful_shutdown(wait_for_shutdown(stop))
                             .await
                     }
@@ -1089,6 +1103,13 @@ stops on Ctrl+C (and SIGTERM on unix) after draining in-flight requests.";
         // dropping the runtime blocks on spawned tasks, and that one only ends when
         // somebody presses Ctrl+C. Aborting an already-finished task is a no-op.
         signal.abort();
+
+        // Every listener has drained. Checkpoint both the generic root and the chat child root;
+        // `begin_shutdown_all` above closed their streams before the shared stop flag was set.
+        if let Err(error) = typecrate_harness::server::flush_all() {
+            eprintln!("typecrate-services-server: final state write failed: {}", error.message);
+            exit = EXIT_RUNTIME;
+        }
 
         if exit == EXIT_OK {
             println!("typecrate-services-server: shutdown complete");

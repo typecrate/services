@@ -27,14 +27,15 @@
 //! `GET`/`PUT`/`PATCH`/`DELETE` of `{id}`. Those twelve are the crate's first endpoints that
 //! WRITE, so their half of this file also pins the store file they leave below the data root.
 //!
-//! Since T6 the generated table also carries the three `ANY` rows of the `/v1/harness` bridge
+//! Since T6 the generated table also carries the three `ANY` rows of the `/v1/harness` bridge and
+//! the two `/v1/chat-assistant` facade rows
 //! (`packages/typecrate/harness/endpoint/harness/harness-route.rs`), registered FIRST because their
 //! route file sorts before every `examples/` tree. This file pins those rows as listing entries and
-//! as dispatches - the literal `ANY` verb, answered by the harness dispatcher - while the REST
-//! catalogue and the `harness.v1` upgrade behind them are proven end to end in
+//! as dispatches - the literal `ANY` verb, answered by the Harness or facade dispatcher - while the
+//! REST catalogue and the `harness.v1` upgrade behind them are proven end to end in
 //! `tests/harness_gateway.rs`. The provider bridge
 //! (`packages/typecrate/provider/endpoint/provider/provider-route.rs`) sorts SECOND, between the
-//! harness and this package's own trees, and contributes four more `ANY` rows - answered here by
+//! harness and this package's own trees, and contributes five more `ANY` rows - answered here by
 //! the provider handler's own verb gate, and proven end to end in
 //! `packages/typecrate/provider/tests/routes.rs`.
 //!
@@ -42,10 +43,9 @@
 //! listener while a router is built per listener: `app()` is `app_for(None, ..)` (the default
 //! listener, unported groups only) and `app_for(Some(N), ..)` serves the groups that declare port
 //! N. The `health` sample is therefore listed TWICE - the same API path, once unported and once on
-//! 8010 - which is why the listing below is twenty-nine rows rather than twenty-eight, and the five
-//! provider rows carry `8800`: eighteen unported rows, five Comfy rows, one `8010` row and five
-//! `8800` rows. The
-//! port semantics are pinned by the three tests at the end of this file: the ported row carries a
+//! 8010, while chat's five rows share 5182. The listing below has thirty-four rows: eighteen
+//! unported rows and sixteen ported rows (five Comfy, five chat, five provider and one `8010`).
+//! Port semantics are pinned by the three tests at the end of this file: the ported row carries a
 //! literal `"port": 8010` key, the 8010 listener answers the ported mount and 404s the unported
 //! ones, and `declared_ports()` reports both declared groups without a router being started.
 
@@ -74,7 +74,9 @@ use serde_json::Value as JsonValue;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use typecrate_services::server::{AppState, app, app_for, declared_ports, normalize_lexically};
+use typecrate_services::server::{
+    AppState, CHAT_SERVICE_PORT, app, app_for_bound, declared_ports, normalize_lexically,
+};
 
 /// Seconds a shutdown is allowed to take before the test calls it hung. Graceful
 /// shutdown here is "stop accepting, finish what is in flight", which is
@@ -221,11 +223,22 @@ impl TestServer {
     /// a path declared on two ports really is served twice, and that a port listener has no
     /// unported route on it at all.
     async fn serve_for(port: Option<u16>, state: AppState) -> Self {
-        Self::serve(app_for(port, state)).await
+        Self::serve_with(move |bound_port| {
+            app_for_bound(port, state, bound_port)
+        })
+        .await
     }
 
     /// Binds one ephemeral loopback socket and serves `router` on it.
     async fn serve(router: axum::Router) -> Self {
+        Self::serve_with(move |_| router).await
+    }
+
+    /// Binds first, then builds the router with the socket's actual port for facade identity.
+    async fn serve_with<F>(factory: F) -> Self
+    where
+        F: FnOnce(u16) -> axum::Router,
+    {
         // Port 0 == ask the OS for a free port: parallel `cargo test` workers and a
         // busy dev machine can never collide, and nothing is killed on the way in.
         // The port the ROUTE groups declare is a routing key, never the socket this
@@ -236,6 +249,7 @@ impl TestServer {
         let local = listener
             .local_addr()
             .expect("the bound listener reports its address");
+        let router = factory(local.port());
 
         // `rx` is not declared `mut`: `.await` takes the receiver by value and polls
         // it through an internal pin (tokio 1.54.1 `oneshot.rs:1268`).
@@ -2006,8 +2020,9 @@ async fn pets_list_ignores_every_query_parameter_it_does_not_declare() {
 const PLAYGROUND_CSP: &str = "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'";
 
 /// The whole listing, exactly as the generated table serialises it today: the five `/v1/comfy`
-/// rows, the three `/v1/harness` rows, the four `/providers/private/v1` rows, the fifteen sample
-/// endpoints, and the one demo row that declares `8010` - in order, with the summaries their
+/// rows, the six generic/chat `/v1/harness` rows, the two `/v1/chat-assistant` rows, the five
+/// `/providers/private/v1` rows, the fifteen sample endpoints, and the one demo row that declares
+/// `8010` - in order, with the summaries their
 /// route files author.
 ///
 /// Two orders combine into this sequence, and both are pinned elsewhere:
@@ -2094,6 +2109,38 @@ fn route_table() -> JsonValue {
             "method": "ANY",
             "path": "/v1/harness/{*rest}",
             "summary": "Underload harness API resources",
+        },
+        // Chat declares the same three mounts on its independent 5182 listener and child root.
+        {
+            "method": "ANY",
+            "path": "/v1/harness",
+            "summary": "Chat Harness service document on port 5182",
+            "port": 5182,
+        },
+        {
+            "method": "ANY",
+            "path": "/v1/harness/stream",
+            "summary": "Chat Harness realtime stream on port 5182 (harness.v1 WebSocket)",
+            "port": 5182,
+        },
+        {
+            "method": "ANY",
+            "path": "/v1/harness/{*rest}",
+            "summary": "Chat Harness API resources on port 5182",
+            "port": 5182,
+        },
+        // The public facade shares the same chat listener and child root.
+        {
+            "method": "ANY",
+            "path": "/v1/chat-assistant",
+            "summary": "Chat assistant service document on port 5182",
+            "port": 5182,
+        },
+        {
+            "method": "ANY",
+            "path": "/v1/chat-assistant/{*rest}",
+            "summary": "Chat assistant API resources on port 5182",
+            "port": 5182,
         },
         // The provider bridge, registered SECOND (its route file sorts between the harness and this
         // package's `examples/` trees) and in the order that file's `crate::service_routes!` block
@@ -2578,17 +2625,17 @@ async fn routes_metadata_lists_exactly_the_generated_endpoints() {
     );
     assert_eq!(
         entries.len(),
-        29,
-        "the listing did not report the five Comfy rows, the three harness rows, the five provider \
-         rows, the fifteen sample endpoints and the eleven ported rows: {raw}"
+        34,
+        "the listing did not report the five Comfy rows, the six generic/chat harness rows, the two facade rows, \
+         the five provider rows, the fifteen sample endpoints and the sixteen ported rows: {raw}"
     );
 
     // The port half of the shape, asserted as an exact list rather than a filter that merely
-    // "finds" a ported row: exactly ELEVEN rows carry `port` - the five Comfy rows in listing order,
-    // then the five `8800` provider rows, then the second `GET /v1/services/health` declaration
-    // on `8010`. Every other row must have no `port` key at all, which is what
-    // `skip_serializing_if` is for - a `"port": null` on an unported row would be a wire-format
-    // change hiding behind this test's `body` comparison.
+    // "finds" a ported row: exactly SIXTEEN rows carry `port` - the five Comfy rows, the five
+    // chat 5182 rows (three Harness plus two facade), the five `8800` provider rows, then the
+    // second `GET /v1/services/health` declaration on `8010`. Every other row must have no `port`
+    // key at all, which is what `skip_serializing_if` is for - a `"port": null` on an unported row
+    // would be a wire-format change hiding behind this test's `body` comparison.
     let ported: Vec<(&str, &str, u16)> = entries
         .iter()
         .filter_map(|&(method, path, _, port)| port.map(|port| (method, path, port)))
@@ -2601,6 +2648,11 @@ async fn routes_metadata_lists_exactly_the_generated_endpoints() {
             ("ANY", "/v1/preferences/variables", COMFY_GATEWAY_PORT),
             ("ANY", "/v1/comfy/{*rest}", COMFY_CLOUD_PORT),
             ("ANY", "/v1/comfy/{*rest}", COMFY_WORKFLOWS_PORT),
+            ("ANY", "/v1/harness", CHAT_SERVICE_PORT),
+            ("ANY", "/v1/harness/stream", CHAT_SERVICE_PORT),
+            ("ANY", "/v1/harness/{*rest}", CHAT_SERVICE_PORT),
+            ("ANY", "/v1/chat-assistant", CHAT_SERVICE_PORT),
+            ("ANY", "/v1/chat-assistant/{*rest}", CHAT_SERVICE_PORT),
             (
                 "ANY",
                 "/providers/private/v1/chat/completions",
@@ -2839,10 +2891,10 @@ fn dispatch_on_port(
     }
 }
 
-/// The twenty-nine rows of `route_table`, in that order, each with its contract answer and the
+/// The thirty-four rows of `route_table`, in that order, each with its contract answer and the
 /// listener it is served on.
 ///
-/// The thirteen `ANY` rows come first, and they are dispatched with the LITERAL method the listing
+/// The eighteen `ANY` rows come first, and they are dispatched with the LITERAL method the listing
 /// advertises: `axum::routing::any` matches every verb, so an `ANY` request really does reach the
 /// handler, and the answer is the handler's OWN contract response for a verb it does not declare.
 /// The five Comfy rows are a dispatcher mount: `/v1/comfy` and the three `/v1/comfy/{*rest}` rows
@@ -2860,14 +2912,15 @@ fn dispatch_on_port(
 /// `the_advertised_any_verb_is_refused_before_readiness_on_every_route`, proves the same bytes against
 /// a ready AND an unready state).
 ///
-/// The five Comfy rows are dispatched against their own 9000/9300/9350 listeners; rows 12-16 are
-/// the provider mount on 8800, and the ported `health` row is on 8010. The `health` answer happens
+/// The five Comfy rows are dispatched against their own 9000/9300/9350 listeners; rows 14-18 are
+/// the provider mount on 8800 (after the two facade rows), and the ported `health` row is on 8010.
+/// The `health` answer happens
 /// to be the same body its unported twin answers on the default listener - the same handler, and a
 /// port is not part of the URL - which is exactly the point: two listeners, one API path, neither
 /// declaration overriding the other. The provider rows have no unported twin, so their 8800 answer
 /// is the only answer those paths have anywhere. The isolation half (what a port listener does NOT
 /// serve) is pinned by the dedicated port tests below.
-fn dispatch_plan() -> [Dispatch; 29] {
+fn dispatch_plan() -> [Dispatch; 34] {
     let pets = pets();
     let locations = locations();
     [
@@ -2946,6 +2999,53 @@ fn dispatch_plan() -> [Dispatch; 29] {
             None,
             reqwest::StatusCode::NOT_FOUND,
             r#"{"error":{"message":"Unknown API route: ANY /v1/harness/probe"}}"#,
+            None,
+        ),
+        // The chat groups answer the same dispatcher contracts on their own 5182 listener.
+        dispatch_on_port(
+            CHAT_SERVICE_PORT,
+            "ANY",
+            "/v1/harness",
+            None,
+            reqwest::StatusCode::METHOD_NOT_ALLOWED,
+            r#"{"error":{"message":"Use GET for /v1/harness."}}"#,
+            None,
+        ),
+        dispatch_on_port(
+            CHAT_SERVICE_PORT,
+            "ANY",
+            "/v1/harness/stream",
+            None,
+            reqwest::StatusCode::METHOD_NOT_ALLOWED,
+            r#"{"error":{"message":"The stream upgrade is a GET."}}"#,
+            None,
+        ),
+        dispatch_on_port(
+            CHAT_SERVICE_PORT,
+            "ANY",
+            "/v1/harness/{*rest}",
+            None,
+            reqwest::StatusCode::NOT_FOUND,
+            r#"{"error":{"message":"Unknown API route: ANY /v1/harness/probe"}}"#,
+            None,
+        ),
+        // The facade's unknown routes retain its public 404 envelope on the same chat listener.
+        dispatch_on_port(
+            CHAT_SERVICE_PORT,
+            "ANY",
+            "/v1/chat-assistant",
+            None,
+            reqwest::StatusCode::NOT_FOUND,
+            r#"{"error":{"message":"Unknown chat-assistant route: ANY /v1/chat-assistant. This server serves the chat-assistant API at /v1/chat-assistant/conversations (the generic harness is /v1/harness)."}}"#,
+            None,
+        ),
+        dispatch_on_port(
+            CHAT_SERVICE_PORT,
+            "ANY",
+            "/v1/chat-assistant/{*rest}",
+            None,
+            reqwest::StatusCode::NOT_FOUND,
+            r#"{"error":{"message":"Unknown chat-assistant route: ANY /v1/chat-assistant/probe. This server serves the chat-assistant API at /v1/chat-assistant/conversations (the generic harness is /v1/harness)."}}"#,
             None,
         ),
         // The provider bridge, in its route file's declaration order, on the 8800 listener. No body
@@ -3152,6 +3252,7 @@ async fn every_listed_endpoint_is_the_method_the_socket_dispatches() {
     // even though the routes declare fixed ports.
     let isolated = TestServer::serve_for(Some(PORTED_HEALTH_PORT), store.state()).await;
     let provider = TestServer::serve_for(Some(PROVIDER_PORT), store.state()).await;
+    let chat = TestServer::serve_for(Some(CHAT_SERVICE_PORT), store.state()).await;
     let comfy_gateway = TestServer::serve_for(Some(COMFY_GATEWAY_PORT), store.state()).await;
     let comfy_cloud = TestServer::serve_for(Some(COMFY_CLOUD_PORT), store.state()).await;
     let comfy_workflows = TestServer::serve_for(Some(COMFY_WORKFLOWS_PORT), store.state()).await;
@@ -3207,6 +3308,7 @@ async fn every_listed_endpoint_is_the_method_the_socket_dispatches() {
             // The provider mount's own listener: without this arm every one of the five provider
             // plan rows would hit the panic below instead of being dispatched.
             Some(PROVIDER_PORT) => &provider,
+            Some(CHAT_SERVICE_PORT) => &chat,
             // The three Comfy listeners. Each is a real `app_for` router, so the bridge is
             // dispatched through the same generated table the binary serves.
             Some(COMFY_GATEWAY_PORT) => &comfy_gateway,
@@ -3313,6 +3415,7 @@ async fn every_listed_endpoint_is_the_method_the_socket_dispatches() {
     comfy_cloud.shutdown().await;
     comfy_gateway.shutdown().await;
     provider.shutdown().await;
+    chat.shutdown().await;
     isolated.shutdown().await;
     server.shutdown().await;
 }
@@ -3570,7 +3673,6 @@ fn assert_wildcard_cors(response: &reqwest::Response) {
         ACCESS_CONTROL_ALLOW_ORIGIN,
         ACCESS_CONTROL_ALLOW_METHODS,
         ACCESS_CONTROL_ALLOW_HEADERS,
-        ACCESS_CONTROL_EXPOSE_HEADERS,
     ] {
         assert_eq!(
             header_value(response, name),
@@ -3578,6 +3680,10 @@ fn assert_wildcard_cors(response: &reqwest::Response) {
             "every response must carry the transport's wildcard CORS policy"
         );
     }
+    assert_eq!(
+        header_value(response, ACCESS_CONTROL_EXPOSE_HEADERS),
+        Some(typecrate_harness::server::HARNESS_EXPOSE_HEADERS)
+    );
     assert_eq!(
         header_value(response, PRIVATE_NETWORK_ALLOW_HEADER),
         Some("true"),
@@ -3636,7 +3742,7 @@ async fn cors_accepts_every_origin_and_preflights_echo_the_request() {
     );
     assert_eq!(
         header_value(&preflight, ACCESS_CONTROL_EXPOSE_HEADERS),
-        Some("*")
+        Some(typecrate_harness::server::HARNESS_EXPOSE_HEADERS)
     );
     assert_eq!(
         header_value(&preflight, PRIVATE_NETWORK_ALLOW_HEADER),
@@ -3805,12 +3911,14 @@ async fn comfy_bridge_serves_the_real_workflow_collection_and_redirect_tier() {
 #[tokio::test]
 async fn declared_ports_reports_exactly_the_ports_the_listing_declares() {
     // The helper is derived from the generated table, so it has to agree with the published
-    // listing to the row: `[8010, 8800, 9000, 9300, 9350]` here, and the ten `port`-carrying rows
-    // there (five Comfy rows across its three listeners, four on 8800, one on 8010). Asserted as
+    // listing to the row: `[5182, 8010, 8800, 9000, 9300, 9350]` here, and the sixteen
+    // `port`-carrying rows there (five Comfy rows, five chat rows, five provider rows, one 8010).
+    // Asserted as
     // an exact `Vec` (sorted and deduplicated by contract), never as `contains`.
     assert_eq!(
         declared_ports(),
         vec![
+            CHAT_SERVICE_PORT,
             PORTED_HEALTH_PORT,
             PROVIDER_PORT,
             COMFY_GATEWAY_PORT,
